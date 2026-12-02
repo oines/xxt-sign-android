@@ -1,6 +1,7 @@
 package com.xxt.sign.study
 
 import com.xxt.sign.App
+import com.xxt.sign.CourseAutomationService
 import com.xxt.sign.core.AccountStore
 import com.xxt.sign.core.LogStore
 import com.xxt.sign.core.Settings
@@ -92,7 +93,7 @@ object CourseRunQueue {
 
     fun isRunning(courseKey: String): Boolean = stateOf(courseKey)?.running == true
 
-    /** 有没有任何课程在跑/排队：签到巡检跟着这个决定要不要常驻 */
+    /** 有没有任何课程在跑或排队 */
     fun anyActive(): Boolean = _states.value.values.any { it.running || it.phase == Phase.QUEUED }
 
     /** 开始 / 暂停。按钮只有这两种含义。 */
@@ -120,6 +121,7 @@ object CourseRunQueue {
         }
         // 开前台服务：拿 PARTIAL_WAKE_LOCK + 常驻通知（锁屏/退后台也能继续刷）
         runCatching { StudyService.start(App.ctx) }
+        runCatching { CourseAutomationService.start(App.ctx) }
         ensureRunner(account.id)
     }
 
@@ -170,6 +172,7 @@ object CourseRunQueue {
         }
         stopRunner()
         runCatching { StudyService.stop(App.ctx) }
+        runCatching { CourseAutomationService.stop(App.ctx) }
     }
 
     private fun ensureRunner(accountId: String) {
@@ -287,18 +290,7 @@ object CourseRunQueue {
             LogStore.add("[课程] ${course.title}：没有待刷视频，跳过", true)
         }
 
-        // 4) 章节测验（只有 workA；其它 worktype 不猜，留给体检报出来）
-        update(key) { it.copy(phase = Phase.QUIZ, message = "正在做章节测验", currentChapter = "") }
-        if (audit.quizChapters.isEmpty()) {
-            LogStore.add("[测验] ${course.title}：没有待做测验，跳过", true)
-        } else {
-            LogStore.add(
-                "[测验] ${course.title}：${audit.quizChapters.size} 章共 ${audit.audit.quizPending} 份 workA 测验要交",
-                true
-            )
-            runCatching { runQuiz(account, course, api) }
-                .onFailure { LogStore.add("[测验] ${course.title} 测验阶段出错：${it.message}", false) }
-        }
+        // 测验只由测验页的勾选任务启动，刷课流程不代为答题。
 
         // 5) 收尾：再体检一次，把「还差什么」刷新到最新（用户验收就看这个数）
         suspend fun auditOnce(): CourseAudit? = runCatching {

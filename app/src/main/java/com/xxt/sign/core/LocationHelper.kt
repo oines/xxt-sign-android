@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.os.Looper
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 
@@ -97,9 +98,17 @@ object LocationHelper {
     private const val GOOD_ENOUGH_MS = 30 * 60_000L
 
     /**
-     * 缓存最多接受到多久。
-     * 故意放得很宽：教室坐标半天前和现在基本是同一个地方，
-     * 卡「1 小时内」会把明明可用的定位白白丢掉。
+     * 「直接采信缓存」的窗口 —— **只有 2 分钟**。
+     *
+     * 真机发现 `fused` 的缓存在关闭模拟定位后仍返回旧的模拟坐标和旧精度，
+     * 窗口过大会把过期位置当当前位置提交。2 分钟对「人还在教室」足够。
+     */
+    private const val CACHE_FAST_MS = 2 * 60_000L
+
+    /**
+     * 缓存最多接受到多久（最后兜底用）。
+     *
+     * 只在「实时完全拿不到」时才走到这里，并且会明确打日志说明用的是多久以前的。
      */
     private const val CACHE_MAX_AGE_MS = 24 * 60 * 60_000L
 
@@ -108,6 +117,158 @@ object LocationHelper {
 
     fun enabledProviders(lm: LocationManager): List<String> =
         PROVIDERS.filter { runCatching { lm.isProviderEnabled(it) }.getOrDefault(false) }
+
+    /**
+     * 诊断：把「为什么拿不到 provider」一次说清。
+     *
+     * 真机踩过：日志只有一行 `[定位] 可用 provider:` 后面空白，完全看不出是
+     * 权限没给、系统定位总开关关着、还是前台服务类型被限。
+     */
+    fun diagnose(ctx: Context): String {
+        val sb = StringBuilder()
+        val fine = runCatching {
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                ctx, android.Manifest.permission.ACCESS_FINE_LOCATION
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        val coarse = runCatching {
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                ctx, android.Manifest.permission.ACCESS_COARSE_LOCATION
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        sb.append("FINE=").append(fine).append(" COARSE=").append(coarse)
+
+        val lm = manager(ctx)
+        if (lm == null) {
+            sb.append(" | LocationManager=null")
+            return sb.toString()
+        }
+        // 系统定位总开关（Android 9+）
+        val master = runCatching { lm.isLocationEnabled }.getOrNull()
+        sb.append(" | 系统定位开关=").append(master ?: "?")
+
+        sb.append(" | 各 provider: ")
+        sb.append(
+            PROVIDERS.joinToString(", ") { p ->
+                val st = runCatching { lm.isProviderEnabled(p) }
+                val v = st.getOrNull()
+                val err = st.exceptionOrNull()?.javaClass?.simpleName
+                "$p=${when {
+                    err != null -> "异常($err)"
+                    v == true -> "开"
+                    else -> "关"
+                }}"
+            }
+        )
+        return sb.toString()
+    }
+
+    /**
+     * 定位自检：逐个 provider **强制请求一次**，把结果原样返回给 UI。
+     *
+     * 用于排查「模拟定位到底有没有进系统」「为什么 provider 列表是空的」。
+     * 与 [current] 的区别：
+     *  - 不做任何优先级筛选、不提前返回，**所有 provider 都试一遍**
+     *  - 把 `isProviderEnabled` 的原始返回值（含异常）都记下来
+     *  - 同时读 `getLastKnownLocation`（模拟定位通常只写这一份）
+     *
+     * @return 多行文本，直接显示在弹窗里
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun selfTest(ctx: Context, timeoutMs: Long = 6_000L): String = coroutineScope {
+        val sb = StringBuilder()
+        sb.append(diagnose(ctx)).append('\n')
+        val lm = manager(ctx) ?: run {
+            sb.append("LocationManager = null（系统服务取不到）")
+            return@coroutineScope sb.toString()
+        }
+
+        // 逐个 provider 读「上次位置」——模拟定位 hook 系统服务时，这里最先能看到
+        for (p in providersToTry(lm)) {
+            val enabledRaw = runCatching { lm.isProviderEnabled(p) }
+            val last = runCatching { lm.getLastKnownLocation(p) }
+            val lastTxt = last.getOrNull()?.let {
+                String.format(
+                    Locale.US, "%.6f,%.6f 精度%d  %s%s",
+                    it.latitude, it.longitude, it.accuracy.toInt(),
+                    ageTextOf(it), if (isMock(it)) " ·模拟" else ""
+                )
+            } ?: (last.exceptionOrNull()?.let { "读取异常(${it.javaClass.simpleName})" } ?: "null")
+
+            sb.append("\n[$p] ")
+                .append("isProviderEnabled=")
+                .append(
+                    when {
+                        enabledRaw.isSuccess -> enabledRaw.getOrNull().toString()
+                        else -> "异常(${enabledRaw.exceptionOrNull()?.javaClass?.simpleName})"
+                    }
+                )
+                .append("  上次位置=").append(lastTxt)
+        }
+
+        // 再实时订阅一次，看有没有 provider 真能推数据进来
+        val got = LinkedHashMap<String, Location>()
+        val listeners = LinkedHashMap<String, LocationListener>()
+        val looper = Looper.getMainLooper()
+        for (p in providersToTry(lm)) {
+            val l = object : LocationListener {
+                override fun onLocationChanged(location: Location) { got[p] = location }
+                @Deprecated("deprecated in API 29")
+                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                override fun onProviderEnabled(provider: String) {}
+                override fun onProviderDisabled(provider: String) {}
+            }
+            val ok = runCatching { lm.requestLocationUpdates(p, 0L, 0f, l, looper) }.isSuccess
+            if (ok) listeners[p] = l
+            sb.append("\n订阅 $p：").append(if (ok) "成功" else "失败")
+        }
+
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline && got.isEmpty()) {
+            delay(200)
+        }
+        listeners.forEach { (_, l) -> runCatching { lm.removeUpdates(l) } }
+
+        sb.append("\n\n实时结果：")
+        if (got.isEmpty()) {
+            sb.append("${timeoutMs / 1000} 秒内没有任何 provider 推送位置")
+        } else {
+            for ((p, l) in got) {
+                sb.append("\n  $p → ").append(
+                    String.format(
+                        Locale.US, "%.6f,%.6f 精度%d%s",
+                        l.latitude, l.longitude, l.accuracy.toInt(),
+                        if (isMock(l)) " ·模拟" else ""
+                    )
+                )
+            }
+        }
+        sb.toString()
+    }
+
+    /**
+     * 取可用的 provider。
+     *
+     * ## 为什么不只看 `isProviderEnabled`
+     *
+     * 真机（小米 Android 14）实测：`dumpsys location` 里 gps / network / fused 三个
+     * provider 都是 `enabled=true allowed=true`，但 `service: ProviderRequest[OFF]`
+     * —— 因为还没人请求定位，系统按需才拉起。这种状态下 `isProviderEnabled()`
+     * 有时会返回 false（或抛异常），于是 App 里「可用 provider」变成空，
+     * 直接放弃取定位。
+     *
+     * **正确做法：不要靠状态查询当门禁，直接去订阅。** `requestLocationUpdates`
+     * 成功就说明这个 provider 能用；失败再跳过。
+     *
+     * 返回顺序上 GPS 优先（最准），其余兜底。
+     */
+    private fun providersToTry(lm: LocationManager): List<String> = buildList {
+        // API 31+ 的 fused 最省电也最快，放第一个试
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(FUSED)
+        add(LocationManager.GPS_PROVIDER)
+        add(LocationManager.NETWORK_PROVIDER)
+        add(LocationManager.PASSIVE_PROVIDER)
+    }.distinct()
 
     /**
      * 最佳缓存定位：在 24 小时内的缓存里**取精度最好的那个**。
@@ -122,7 +283,11 @@ object LocationHelper {
             }
             .map { (p, l) -> Fix(l, p, true) }
             .filter { it.ageMs in 0..maxAgeMs }
-            .minByOrNull { it.accuracy }
+            // **最新优先，同年龄才比精度**。
+            // 原实现是 `minByOrNull { accuracy }`：关闭模拟定位后 fused 会一直返回
+            // 旧的模拟坐标、且精度很好看（30m），按精度排就会挑到那条过期数据。
+            .sortedWith(compareBy({ it.ageMs }, { it.accuracy }))
+            .firstOrNull()
 
     /**
      * 取一次定位（和地图 App 一样：上次位置 + 订阅更新）。
@@ -135,7 +300,7 @@ object LocationHelper {
      * 但 2 分钟内刚到过的那份仍会当候选（地图 App 也是这么用的，模拟定位往往就走这条）。
      */
     /**
-     * 取一次当前位置。**一律以 GPS 为准**（[Settings.useCurrentLocation] 打开时签到时调用）。
+     * 取一次当前位置，仅供用户主动使用“测试定位”功能查看定位状态。
      *
      * 流程：先只订阅 `gps`，够准就立刻返回；室内拿不到再降级订阅其它 provider 兜底
      * （但会标记 provider 和精度，日志里能看出来）。拿到的坐标恒为 **WGS-84**，
@@ -152,8 +317,12 @@ object LocationHelper {
         useCache: Boolean = true
     ): Fix? = coroutineScope {
         val lm = manager(ctx) ?: return@coroutineScope null
-        val enabled = enabledProviders(lm)
-        LogStore.add("[定位] 可用 provider: ${enabled.joinToString()}", true)
+
+        LogStore.add("[定位] 诊断：${diagnose(ctx)}", true)
+        // 不靠 isProviderEnabled 当门禁（它会在 provider 尚未启动时误报 false），
+        // 直接拿候选列表去尝试；订阅失败会自动跳过。
+        val enabled = providersToTry(lm)
+        LogStore.add("[定位] 将尝试 provider: ${enabled.joinToString()}", true)
         if (enabled.isEmpty()) return@coroutineScope null
 
         // 1) 各 provider 的「上次位置」：地图 App 打开时先秒回这份，这里只做候选 + 日志
@@ -170,14 +339,28 @@ object LocationHelper {
         val cached = if (useCache) bestCached(lm) else null
         LogStore.add(
             "[定位] 缓存：" + (
-                cached?.let { "${it.provider} ${describe(it.location)} ${it.ageText}" } ?: "无"
+                cached?.let {
+                    "${it.provider} ${describe(it.location)} ${it.ageText}${mockText(it.location)}"
+                } ?: "无"
                 ),
             true
         )
+        // 快速通道：有足够新的「上次位置」就直接用，不再等实时订阅。
+        //
+        // ## 窗口为什么是 120 秒（而不是原来的 30 分钟）
+        //
+        // 真机发现：`fused` 的缓存在**关闭位置模拟之后仍持续返回旧的模拟坐标和旧精度**。
+        // 原来这里接受 30 分钟内的缓存，等于可能把「上一次模拟出来的点」当成当前位置提交 ——
+        // 人明明在别处，签到的却是旧位置。
+        //
+        // 120 秒对「人还站在教室里」完全够用，又能及时丢掉过期/残留值。
         if (useCache && acceptCachedImmediately && cached != null &&
-            cached.ageMs < GOOD_ENOUGH_MS && !cached.coarse &&
-            cached.provider == LocationManager.GPS_PROVIDER
+            cached.ageMs < CACHE_FAST_MS && !cached.coarse
         ) {
+            LogStore.add(
+                "[定位] 采用缓存（${cached.ageMs / 1000} 秒前${if (isMock(cached.location)) " ·模拟" else ""}）",
+                true
+            )
             return@coroutineScope cached
         }
 
@@ -230,33 +413,33 @@ object LocationHelper {
             }
         }
 
-        try {
-            // 先只订阅 GPS（地图 App 也是先要高精度），室内拿不到再降级
-            if (enabled.contains(LocationManager.GPS_PROVIDER)) {
-                start(listOf(LocationManager.GPS_PROVIDER))
-                awaitFix(startedAt + timeoutMs * 3 / 5)
-                stop()
-                val gpsBest = fixes.filter { it.provider == LocationManager.GPS_PROVIDER }
-                    .minByOrNull { it.accuracy }
-                LogStore.add(
-                    "[定位] GPS 阶段：" +
-                        (gpsBest?.let { "${describe(it.location)} ${it.ageText}" } ?: "没有结果"),
-                    gpsBest != null
-                )
-                // 只有「够准」才提前结束；一般准的 GPS 也继续收其它 provider 的日志，
-                // 免得模拟定位只落在某个 provider 上时被漏掉
-                if (gpsBest != null && gpsBest.accuracy <= GOOD_ACCURACY_M.toInt()) {
-                    return@coroutineScope gpsBest
-                }
-            }
+        // 是否已有一份「够用」的上次位置：有的话就不必等满整个 timeout
+        val usableFallback = (fixes + lastKnown).firstOrNull {
+            it.ageMs in 0..CACHE_MAX_AGE_MS && !it.coarse
+        }
 
-            val pool = enabled.filter { it != LocationManager.GPS_PROVIDER }
-            if (pool.isNotEmpty()) {
-                start(pool)
-                awaitFix(startedAt + timeoutMs)
-            }
+        try {
+            // **所有 provider 并发订阅**，不再给 GPS 单独一个等待阶段。
+            //
+            // 原来先只订阅 gps、等 `timeout*3/5`（12 秒下就是 7.2 秒）才去试其它 provider。
+            // 但室内 GPS 根本收不到卫星（真机日志：`[gps] 上次位置=null`），
+            // 这 7.2 秒纯属白等 —— 对 10 秒一换的二维码是致命的。
+            //
+            // 现在大家一起订阅，谁能出值就用谁，按精度择优。
+            start(enabled)
+            val waitMs = if (usableFallback != null) minOf(timeoutMs, 4_000L) else timeoutMs
+            awaitFix(startedAt + waitMs)
         } finally {
             stop()
+        }
+
+        // 逐 provider 记录这一轮到底谁出值了，日志里能直接看出 gps 有没有戏
+        for (p in enabled) {
+            val best = fixes.filter { it.provider == p && !it.fromCache }.minByOrNull { it.accuracy }
+            LogStore.add(
+                "[定位] $p 实时：" + (best?.let { "${describe(it.location)}" } ?: "无"),
+                best != null
+            )
         }
 
         // 优先这次实时收到的；没有实时结果才退回「上次位置」（够新，或调用方允许缓存）
@@ -270,14 +453,21 @@ object LocationHelper {
             realtime.minByOrNull { it.accuracy }
         }
         if (result == null) {
+            // 兜底：实时完全拿不到时才用缓存。
+            // **排序改成「最新优先」**，而不是原来的「精度最好优先」——
+            // 真机发现关闭模拟定位后 fused 仍返回旧的模拟坐标且精度很漂亮（30m），
+            // 按精度排会把那条过期数据挑出来。
             val fallback = (fixes + lastKnown)
                 .filter { it.ageMs in 0..CACHE_MAX_AGE_MS && (useCache || it.ageMs < FRESH_MS) }
-                .minByOrNull { it.accuracy }
+                .sortedWith(compareBy({ it.ageMs }, { it.accuracy }))
+                .firstOrNull()
             if (fallback != null) {
                 LogStore.add(
-                    "[定位] 没有实时结果，退回上次位置：${fallback.provider} " +
-                        "${describe(fallback.location)} ${fallback.ageText}",
-                    true
+                    "[定位] ⚠ 没有实时结果，退回 ${fallback.ageText} 的位置：" +
+                        "${fallback.provider} ${describe(fallback.location)}" +
+                        mockText(fallback.location) +
+                        "（可能已过期，若要确保准确请到窗边重试）",
+                    false
                 )
             }
             result = fallback
@@ -290,7 +480,7 @@ object LocationHelper {
         }
 
         LogStore.add(
-            "[定位] 最终：" + (
+            "[定位] 最终（耗时 ${System.currentTimeMillis() - startedAt}ms）：" + (
                 result?.let {
                     "${it.provider} ${describe(it.location)} ${it.ageText}" +
                         (if (it.fromCache) "（上次位置）" else "") +
@@ -318,6 +508,8 @@ object LocationHelper {
         val gps = all.firstOrNull {
             it.provider == LocationManager.GPS_PROVIDER && !isMock(it.location) && !it.coarse
         } ?: return null
+        // 只比较近乎同时采到的样本；设备移动或缓存年代差距较大时，不猜坐标系。
+        if (kotlin.math.abs(gps.ageMs - chosen.ageMs) > 30_000L) return null
         val d = GeoCoord.distanceMeters(
             gps.location.latitude, gps.location.longitude,
             chosen.location.latitude, chosen.location.longitude
@@ -344,6 +536,23 @@ object LocationHelper {
 
     private fun describe(l: Location): String =
         String.format(Locale.US, "%.6f,%.6f 精度%dm", l.latitude, l.longitude, l.accuracy.toInt())
+
+    /** 粗略定位（WiFi/基站，精度 > 200 米）不算好结果，签到容易超范围 */
+    private fun isCoarse(l: Location): Boolean = l.accuracy > COARSE_ACCURACY_M
+
+    /** 给自检文本用的简短时间描述 */
+    private fun ageTextOf(l: Location): String {
+        val ms = runCatching {
+            (android.os.SystemClock.elapsedRealtimeNanos() - l.elapsedRealtimeNanos) / 1_000_000L
+        }.getOrDefault(0L)
+        val s = ms / 1000
+        val m = ms / 60_000
+        return when {
+            s < 60 -> "刚刚"
+            m < 60 -> "${m}分钟前"
+            else -> "${m / 60}小时前"
+        }
+    }
 
     @Suppress("DEPRECATION")
     private fun isMock(l: Location): Boolean = runCatching {

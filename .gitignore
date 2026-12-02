@@ -20,3 +20,5 @@ captures/
 *.p12
 *.pem
 secrets.properties
+
+signing.properties

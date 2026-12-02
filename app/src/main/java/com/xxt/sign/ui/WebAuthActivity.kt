@@ -18,14 +18,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * 人工兜底页。
- *
- * 学习通的验证码（滑块 / 文字点选 / 图标点选）来自 captcha.chaoxing.com 的自适应风控，
- * 类型还会变，硬解没有意义。这里直接把官方页面用带 Cookie 的 WebView 打开，
- * 让人自己过一下验证码，完事后把 WebView 里的 Cookie 收回来 —— 风控状态往往就
- * 记在 Cookie 里，后续账号可能就不用再验了。
- *
- * 登录和签到共用这一个页面，只是传进来的 url 不同。
+ * 账号网页登录辅助页，用于账号认证和登录验证码处理。
+ * 签到流程不调用此页面；签到的人机验证由独立的 CaptchaActivity 处理。
  */
 class WebAuthActivity : AppCompatActivity() {
 

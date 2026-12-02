@@ -52,27 +52,20 @@ object SignPlanner {
         val ifPhoto: Int get() = detail.optInt("ifPhoto", detail.optInt("ifphoto", 0))
 
         /** 服务端已经给了签到码（手势 / 签到码场景） */
-        val serverSignCode: String get() = detail.optString("signCode")
 
         val requirement: Requirement
             get() = when {
                 otherId == CxApi.TYPE_QRCODE -> Requirement.QR_CODE
 
-                otherId == CxApi.TYPE_GESTURE || otherId == CxApi.TYPE_CODE ->
-                    if (serverSignCode.isBlank()) Requirement.SIGN_CODE else Requirement.NONE
+                otherId == CxApi.TYPE_GESTURE || otherId == CxApi.TYPE_CODE -> Requirement.SIGN_CODE
 
                 otherId == CxApi.TYPE_LOCATION -> {
-                    // 「使用当前位置」= 签到时自动向系统要 GPS，不依赖手填坐标
-                    if (Settings.useCurrentLocation) {
-                        Requirement.NONE
-                    } else {
-                        val lat = Settings.latitude.ifBlank { Settings.lastGoodLat }
-                        val lon = Settings.longitude.ifBlank { Settings.lastGoodLon }
-                        if (lat.isBlank() || lon.isBlank()) Requirement.LOCATION else Requirement.NONE
-                    }
+                    if (Settings.latitude.isBlank() || Settings.longitude.isBlank()) Requirement.LOCATION
+                    else Requirement.NONE
                 }
 
-                ifPhoto == 1 && Settings.photoPath.isBlank() -> Requirement.PHOTO
+                otherId != CxApi.TYPE_QRCODE && otherId != CxApi.TYPE_GESTURE &&
+                    otherId != CxApi.TYPE_CODE && otherId != CxApi.TYPE_LOCATION && ifPhoto == 1 -> Requirement.PHOTO
 
                 else -> Requirement.NONE
             }
@@ -162,6 +155,7 @@ object SignPlanner {
             )
         }
         return map.values.map { it.build() }
+            .sortedWith(compareBy<Detected>({ it.courseName }, { it.courseId }, { it.aid }))
     }
 
     private class MutableDetected(
@@ -193,8 +187,6 @@ object SignPlanner {
      *     继续下一个，不中断整批。
      *
      * @param qr 二维码活动的扫码结果（其它类型传 null）
-     * @param qrEnc 没扫码但通过 refreshQRCode 拿到了 enc 时使用
-     * @param photoBytes 拍照签到用图
      * @param askHuman 弹人机验证的实现；传 null 表示没人守着（如巡检），只标记不弹
      */
     suspend fun execute(
@@ -202,13 +194,12 @@ object SignPlanner {
         accounts: List<Account>,
         qr: QrPayload? = null,
         signCode: String? = null,
-        photoBytes: ByteArray? = null,
-        qrEnc: String? = null,
         onProgress: (String) -> Unit = {},
         onResult: (SignEngine.Outcome) -> Unit = {},
         askHuman: (suspend (SignFlow.CaptchaPrompt) -> String?)? = null
     ): List<SignEngine.Outcome> {
-        val targets = accounts.filter { it.id in target.accountIds }
+        // Treat every explicitly selected account as the same detected activity.
+        val targets = accounts
         val results = mutableListOf<SignEngine.Outcome>()
         // 扫码 / 拿到 enc 的时刻只算一次：动态二维码的 enc 只有 ewmRefreshTime（实测 5/10/20 秒），
         // 多账号顺序签时后面的账号早就过期了，得让 CxApi 知道真实时间。
@@ -219,7 +210,6 @@ object SignPlanner {
             onResult(o)
             LogStore.add("[${o.title}] ${o.detail}", o.ok)
         }
-
         // 阶段一：无人干预尝试。要验证码的先记下来，不打扰用户
         //
         // ## 为什么并发（扫码签到 10 秒窗口）
@@ -255,17 +245,15 @@ object SignPlanner {
                         }
 
                     val opt = SignOptions(
-                        // 二维码：enc 先看扫到的那份，再退回 refreshQRCode 拿到的那份；rcode 只能是扫码原文
-                        enc = qr?.enc?.takeIf { it.isNotBlank() } ?: qrEnc,
+                        // 二维码：enc 和 rcode 都来自用户扫描的二维码
+                        enc = qr?.enc?.takeIf { it.isNotBlank() },
                         rcode = qr?.raw,
                         // 手势 / 签到码：优先用用户输入的，否则用服务端给的
-                        signCode = signCode?.takeIf { it.isNotBlank() }
-                            ?: target.serverSignCode.takeIf { it.isNotBlank() },
+                        signCode = signCode?.takeIf { it.isNotBlank() },
                         aid = target.aid,
-                        photoBytes = photoBytes,
                         // 扫码入口是 15，课堂入口是 0
                         appType = if (qr != null) CxApi.APP_TYPE_SCAN else CxApi.APP_TYPE_COURSE,
-                        encAt = if (qr != null || qrEnc != null) encAt else 0L
+                        encAt = if (qr != null) encAt else 0L
                     )
 
                     val o = runCatching { SignEngine.signOneActivity(acc, api, act, opt) }
@@ -344,18 +332,5 @@ object SignPlanner {
         acc.id, acc.display, "${target.title} ｜ $msg", false, SignEngine.SignStatus.FAILED
     )
 
-    /**
-     * best-effort：试一次 refreshQRCode 拿动态二维码的 enc。
-     * 拿不到（未开始 / 已结束 / 无权限）就返回 null，由 UI 退回「请扫二维码」。
-     * 这里不抛异常、不报错，失败不影响原流程。
-     */
-    suspend fun tryRefreshEnc(accounts: List<Account>, aid: String): String? {
-        accounts.forEach { acc ->
-            val (s, _) = SignEngine.sessionFor(acc)
-            if (s == null) return@forEach
-            val enc = runCatching { CxApi(s).refreshQRCode(aid) }.getOrNull()
-            if (!enc.isNullOrBlank()) return enc
-        }
-        return null
-    }
+
 }

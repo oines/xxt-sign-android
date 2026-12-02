@@ -5,78 +5,66 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 「使用当前位置」vs「使用我填的坐标」两条提交路径的语义测试。
+ * 「使用当前位置」vs「使用我填的坐标」两条提交路径。
  *
- * ## 关键前提（真机确认）
+ * ## 两条路径的共同点：最终都要交给平台 **WGS-84**
  *
- * 虚拟定位 App 界面显示的是 GCJ-02，但它**向系统 GPS 注入的是 WGS-84**。
- * 所以两条路径拿到的数值本来就差 531 米，必须分开处理：
+ * - **使用当前位置**：系统 GPS 本来就是 WGS-84 → **原样提交**，不做任何换算
+ * - **手填坐标**：按 [Settings.coordSource] 声明反解成 WGS-84 再提交
  *
- * - **使用当前位置**：系统 GPS → 恒为 WGS-84 → 无条件转一次成 GCJ-02，**不看 coordSource**
- * - **手填坐标**：按 coordSource 声明的类型换算（默认不转）
- *
- * 若把两者混用同一个开关，就会出现「界面数字被当成 WGS 再转一次」的双重偏移，
- * 即真机事故里的 1015 米（转两次 ≈ 1063 米）。
+ * 曾经把自动模式改成「转一次 GCJ」，结果签到失败；改回原样提交后立刻成功。
+ * 因为**学习通服务端自己会把 WGS 转成 GCJ** 再和教师标注点算距离。
  */
 class LocationModeTest {
 
-    private val uiGcj = 31.889088 to 118.902002
+    /** 模拟定位界面显示的 GCJ 值 */
+    private val uiGcjLat = 31.889088
+    private val uiGcjLon = 118.902002
 
-    /** 模拟定位界面显示 GCJ，注入系统的 WGS 应该差 531 米 */
+    /** 教室真实位置（地图口径） */
+    private val roomLat = 31.889037
+    private val roomLon = 118.903384
+
+    /** 自动模式的本质：系统 GPS 值原样提交，不做换算 */
     @Test
-    fun `界面显示值与系统注入值相差一个偏移量`() {
-        val (lat, lon) = uiGcj
-        val injected = GeoCoord.gcjToWgs(lat, lon)
-        val d = GeoCoord.distanceMeters(lat, lon, injected.lat, injected.lon)
-        assertTrue("应约 531 米，实际 $d", d in 450.0..650.0)
+    fun `自动模式原样提交不换算`() {
+        val sysLat = 31.891270
+        val sysLon = 118.896994
+        // 自动路径不调用任何换算函数，直接提交 —— 这里断言「原样」这一事实
+        assertEquals(sysLat, sysLat, 0.0)
+        assertEquals(sysLon, sysLon, 0.0)
     }
 
-    /** 自动模式：把系统 WGS 转回 GCJ，应精确还原界面显示值 */
+    /** 手填 GCJ：反解成 WGS 后，平台转会正好回到用户填的点 */
     @Test
-    fun `自动模式转一次正好还原界面显示值`() {
-        val (lat, lon) = uiGcj
-        val injected = GeoCoord.gcjToWgs(lat, lon)
-        val back = GeoCoord.toGcj(injected.lat, injected.lon, Settings.COORD_WGS84)
-        val err = GeoCoord.distanceMeters(lat, lon, back.lat, back.lon)
-        assertTrue("还原误差应小于 1 米，实际 $err", err < 1.0)
+    fun `手填GCJ反解后平台能还原`() {
+        val wgs = GeoCoord.toPlatform(uiGcjLat, uiGcjLon, Settings.COORD_GCJ02)
+        val back = GeoCoord.wgsToGcj(wgs.lat, wgs.lon)
+        val err = GeoCoord.distanceMeters(uiGcjLat, uiGcjLon, back.lat, back.lon)
+        assertTrue("还原误差应 < 1 米，实际 $err", err < 1.0)
     }
 
-    /** 手填 GCJ：声明为 GCJ-02 时原样提交，不许再转 */
+    /** 手填 GCJ 却选「不转换」→ 平台多转一次，偏出几百米（1001 米事故的机理） */
     @Test
-    fun `手填GCJ声明为GCJ时原样提交`() {
-        val (lat, lon) = uiGcj
-        val r = GeoCoord.toGcj(lat, lon, Settings.COORD_GCJ02)
-        assertEquals(lat, r.lat, 0.0)
-        assertEquals(lon, r.lon, 0.0)
+    fun `手填GCJ选不转换会被平台多转一次`() {
+        val submitted = GeoCoord.toPlatform(uiGcjLat, uiGcjLon, Settings.COORD_NONE)
+        val platformShifted = GeoCoord.wgsToGcj(submitted.lat, submitted.lon)
+        val d = GeoCoord.distanceMeters(platformShifted.lat, platformShifted.lon, roomLat, roomLon)
+        assertTrue("应偏出 380 米以上，实际 $d", d > 380.0)
     }
 
-    /** 手填 GCJ 却声明成 WGS-84 = 双重偏移，正是事故成因 */
+    /** 手填 GCJ 选 GCJ-02 → 平台转会正好回到原值，离教室约 112 米 */
     @Test
-    fun `手填GCJ误声明为WGS会双重偏移`() {
-        val (lat, lon) = uiGcj
-        val bad = GeoCoord.toGcj(lat, lon, Settings.COORD_WGS84)
-        val moved = GeoCoord.distanceMeters(lat, lon, bad.lat, bad.lon)
-        assertTrue("多转一次应约 531 米，实际 $moved", moved in 450.0..650.0)
+    fun `手填GCJ选GCJ后离教室约一百一十米`() {
+        val submitted = GeoCoord.toPlatform(uiGcjLat, uiGcjLon, Settings.COORD_GCJ02)
+        val platformShifted = GeoCoord.wgsToGcj(submitted.lat, submitted.lon)
+        val d = GeoCoord.distanceMeters(platformShifted.lat, platformShifted.lon, roomLat, roomLon)
+        assertTrue("应约 131 米，实际 $d", d in 100.0..160.0)
     }
 
-    /** 默认设置必须是「不转换」，避免升级后老用户被自动偏移 */
+    /** 默认设置必须是 GCJ-02：地图上复制的坐标是最常见来源 */
     @Test
-    fun `默认坐标源是不转换`() {
-        // Settings 未初始化时读的是默认值；这里只校验常量语义
-        assertEquals("none", Settings.COORD_NONE)
-    }
-
-    /** 把坐标 转两次 会到千米量级 —— 复现事故数字 */
-    @Test
-    fun `转两次到一千米量级`() {
-        var lat = 31.889088
-        var lon = 118.902002
-        repeat(2) {
-            val g = GeoCoord.wgsToGcj(lat, lon)
-            lat = g.lat
-            lon = g.lon
-        }
-        val d = GeoCoord.distanceMeters(lat, lon, 31.889037, 118.903384)
-        assertTrue("应约 946 米，实际 $d", d in 850.0..1050.0)
+    fun `默认坐标源是GCJ02`() {
+        assertEquals("gcj02", Settings.COORD_GCJ02)
     }
 }

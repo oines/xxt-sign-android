@@ -7,7 +7,7 @@ import com.xxt.sign.net.SignOptions
 /**
  * 单活动签到的共享流程：先直接签，被要求验证码时转人工（人工滑完立刻带 validate 重发）。
  *
- * [SignRunner] 和 [SignPlanner] 都用它，避免两处各写一遍。
+ * [SignPlanner] 使用这段共享流程，避免两处各写一遍。
  * 人工弹窗一律走 [HumanCaptcha]，保证多个账号不会互相覆盖。
  */
 object SignFlow {

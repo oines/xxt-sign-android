@@ -3,7 +3,7 @@ package com.xxt.sign.core
 import android.content.Context
 import android.content.SharedPreferences
 
-/** 全局可调参数：位置签到坐标、拍照签到图片、自动巡检开关 */
+/** 全局可调参数：位置坐标和课堂范围 */
 object Settings {
     const val QUIZ_NONE = "off"
     const val QUIZ_AUTO = "auto"
@@ -11,22 +11,49 @@ object Settings {
     const val QUIZ_YANXI = "yanxi"
     const val QUIZ_LEMON = "lemon"
 
-    /** 坐标原样提交，不做任何换算（默认） */
+    /**
+     * 坐标原样提交，不做任何换算（默认）。
+     *
+     * 注意：**学习通服务端要的是 WGS-84**（它会自己转成 GCJ-02 再算距离）。
+     * 所以如果你的坐标已经是 WGS-84，选这个就对了。
+     */
     const val COORD_NONE = "none"
 
-    /** 输入坐标是 WGS-84（GPS 原始）→ 提交换算成 GCJ-02 */
+    /** 输入坐标是 WGS-84（GPS 原始）→ 原样提交（平台自己会转） */
     const val COORD_WGS84 = "wgs84"
 
-    /** 输入坐标已经是 GCJ-02（高德/腾讯/学习通口径）→ 原样提交 */
+    /**
+     * 输入坐标是 GCJ-02（高德/腾讯/地图上看到的值）→ **反解成 WGS-84 再提交**。
+     *
+     * 平台拿到 WGS 后会转成 GCJ 去比对，转回来正好等于你在地图上选的点。
+     * 若原样提交 GCJ，平台会再转一次 → 双重偏移（千米级）。
+     */
     const val COORD_GCJ02 = "gcj02"
 
-    /** 输入坐标是 BD-09（百度）→ 提交换算成 GCJ-02 */
+    /** 输入坐标是 BD-09（百度）→ 先转 GCJ-02，再反解成 WGS-84 提交 */
     const val COORD_BD09 = "bd09"
+
+    // ---------------------------------------------------------- 提交坐标形式
+    //
+    // 「输入是什么坐标系」和「发出去要哪种坐标系」是两件事，拆开才能做对照实验：
+    // 同一份坐标，三种发法各试一次，哪个能签上就说明平台要的是哪个。
+
+    /** 提交 WGS-84（默认）。学习通可能会自己再转成 GCJ-02 去算距离 */
+    const val SUBMIT_WGS = "wgs"
+
+    /** 提交 GCJ-02（地图坐标）。用于验证「平台不转换」的假设 */
+    const val SUBMIT_GCJ = "gcj"
+
+    /** 原样提交，一个数字都不动。纯排查用 */
+    const val SUBMIT_RAW = "raw"
 
     private lateinit var sp: SharedPreferences
 
     fun init(c: Context) {
         sp = c.getSharedPreferences("xxt_prefs", Context.MODE_PRIVATE)
+        // Clear preferences for sign features removed from the UI and request flow.
+        sp.edit().remove("address").remove("photo").remove("auto").remove("interval")
+            .remove("lastGoodLat").remove("lastGoodLon").remove("useCurrentLocation").apply()
     }
 
     var latitude: String
@@ -37,13 +64,38 @@ object Settings {
         get() = sp.getString("lon", "") ?: ""
         set(v) = sp.edit().putString("lon", v).apply()
 
-    var address: String
-        get() = sp.getString("address", "") ?: ""
-        set(v) = sp.edit().putString("address", v).apply()
 
-    var photoPath: String
-        get() = sp.getString("photo", "") ?: ""
-        set(v) = sp.edit().putString("photo", v).apply()
+    data class FavoriteLocation(
+        val name: String,
+        val latitude: String,
+        val longitude: String,
+        val coordSource: String
+    )
+
+    var favoriteLocations: List<FavoriteLocation>
+        get() = runCatching {
+            val array = org.json.JSONArray(sp.getString("favoriteLocations", "[]"))
+            (0 until array.length()).mapNotNull { index ->
+                val item = array.optJSONObject(index) ?: return@mapNotNull null
+                val name = item.optString("name").trim()
+                val lat = item.optString("lat").trim()
+                val lon = item.optString("lon").trim()
+                if (name.isBlank() || lat.isBlank() || lon.isBlank()) null
+                else FavoriteLocation(name, lat, lon, item.optString("coordSource", COORD_GCJ02))
+            }
+        }.getOrDefault(emptyList())
+        set(value) {
+            val array = org.json.JSONArray()
+            value.forEach { favorite ->
+                array.put(org.json.JSONObject().apply {
+                    put("name", favorite.name)
+                    put("lat", favorite.latitude)
+                    put("lon", favorite.longitude)
+                    put("coordSource", favorite.coordSource)
+                })
+            }
+            sp.edit().putString("favoriteLocations", array.toString()).apply()
+        }
 
     /**
      * 「立即签到」要处理的账号（多选）。
@@ -73,50 +125,15 @@ object Settings {
         }.getOrDefault(emptySet())
         set(v) = sp.edit().putString("homeworkCourseFilter", org.json.JSONArray(v.toList()).toString()).apply()
 
-    var autoMonitor: Boolean
-        get() = sp.getBoolean("auto", false)
-        set(v) = sp.edit().putBoolean("auto", v).apply()
-
     /** 已手动指定的签到码（留空表示用服务端活动里的签到码） */
     var manualSignCode: String
         get() = sp.getString("signCode", "") ?: ""
         set(v) = sp.edit().putString("signCode", v).apply()
 
-    /** 巡检间隔（秒） */
-    var intervalSeconds: Int
-        get() = sp.getInt("interval", 5).coerceIn(1, 600)
-        set(v) = sp.edit().putInt("interval", v.coerceIn(1, 600)).apply()
-
-    /**
-     * 签到时是否**自动使用系统 GPS 当前位置**。
-     *
-     * - `true`：签到时现场从系统 GPS 取一次坐标，**原样提交，不做任何换算**。
-     *   完全忽略手动输入框和 [coordSource]。
-     * - `false`：用用户填在「位置坐标」里的值，并按 [coordSource] 解释那个值是哪种坐标系。
-     *
-     * ## 为什么自动模式不做换算（真机实测）
-     *
-     * 曾在这里无条件做一次 WGS→GCJ（理由是「系统 GPS 恒为 WGS」）。但实测推翻了它：
-     *
-     * ```
-     * 系统 GPS 原始(WGS)  31.891270, 118.896994   离教室 652 米
-     * 转一次后(GCJ)       31.889088, 118.902002   离教室 131 米   ← 数值上更近
-     * ```
-     *
-     * 但提交这个更近的 GCJ 值，学习通反而报**超出范围**；改成原样提交后立刻签到成功。
-     * 说明**服务端自己会把收到的坐标转一次**，我们再转就是双重偏移。
-     */
-    var useCurrentLocation: Boolean
-        get() = sp.getBoolean("useCurrentLocation", true)
-        set(v) = sp.edit().putBoolean("useCurrentLocation", v).apply()
-
     /**
      * **手动输入**坐标所用的坐标系 —— 语义是「我填进去的这串数字是什么坐标系」。
      *
-     * 只在 [useCurrentLocation] = false 时生效。默认 [COORD_NONE]（原样提交）。
-     *
-     * 注意：这个设置**不影响**「使用当前位置」。系统 GPS 恒为 WGS-84，
-     * 自动模式会无条件转成 GCJ-02，不看这里。
+     * 用于解释手动填写的坐标是什么坐标系。
      *
      * ## 为什么要用户自己声明
      *
@@ -130,10 +147,44 @@ object Settings {
 
     /** 坐标系的可读名字，给设置页和日志用 */
     fun coordSourceLabel(v: String = coordSource): String = when (v) {
-        COORD_WGS84 -> "WGS-84（GPS 原始）"
-        COORD_GCJ02 -> "GCJ-02（高德/腾讯）"
-        COORD_BD09 -> "BD-09（百度）"
-        else -> "不转换（原样提交）"
+        COORD_WGS84 -> "WGS-84（GPS 原始，原样提交）"
+        COORD_GCJ02 -> "GCJ-02（地图/高德，自动转 WGS 提交）"
+        COORD_BD09 -> "BD-09（百度，自动转 WGS 提交）"
+        else -> "原样提交（不转换）"
+    }
+
+    /** Compact label for the location dialog; the picker title contains the full explanation. */
+    fun coordSourceShortLabel(v: String = coordSource): String = when (v) {
+        COORD_WGS84 -> "WGS-84"
+        COORD_GCJ02 -> "GCJ-02"
+        COORD_BD09 -> "BD-09"
+        else -> "原样"
+    }
+
+    /**
+     * **提交给平台的坐标形式** —— 与 [coordSource] 解耦。
+     *
+     * [coordSource] 回答「我填进去的数字是什么坐标系」；
+     * 这个回答「最终发出去的要哪种坐标系」。
+     *
+     * 默认 [SUBMIT_WGS]：平台拿到 WGS 后自己转 GCJ 再算距离。
+     * 如果实测发现平台并不转换，就切到 [SUBMIT_GCJ]。
+     */
+    var submitForm: String
+        get() = sp.getString("submitForm", SUBMIT_WGS) ?: SUBMIT_WGS
+        set(v) = sp.edit().putString("submitForm", v).apply()
+
+    fun submitFormLabel(v: String = submitForm): String = when (v) {
+        SUBMIT_GCJ -> "GCJ-02（地图坐标）"
+        SUBMIT_RAW -> "原样（完全不处理）"
+        else -> "WGS-84（GPS 原始）"
+    }
+
+    /** Compact label for the location dialog. */
+    fun submitFormShortLabel(v: String = submitForm): String = when (v) {
+        SUBMIT_GCJ -> "GCJ-02"
+        SUBMIT_RAW -> "原样"
+        else -> "WGS-84"
     }
 
     /**
@@ -246,15 +297,6 @@ object Settings {
         get() = sp.getString("popQuizSubmitUrl", "") ?: ""
         set(v) = sp.edit().putString("popQuizSubmitUrl", v).apply()
 
-    /** 最近一次成功的定位，位置签到用它兜底 */
-    var lastGoodLat: String
-        get() = sp.getString("lastGoodLat", "") ?: ""
-        set(v) = sp.edit().putString("lastGoodLat", v).apply()
-
-    var lastGoodLon: String
-        get() = sp.getString("lastGoodLon", "") ?: ""
-        set(v) = sp.edit().putString("lastGoodLon", v).apply()
-
     /** 题库来源：auto（内置免费源）/ tikuadapter / yanxi / lemon / off */
     var quizProvider: String
         get() = sp.getString("quizProvider", QUIZ_AUTO) ?: QUIZ_AUTO
@@ -292,6 +334,11 @@ object Settings {
     var quizLastPatrolAt: Long
         get() = sp.getLong("quizLastPatrol", 0L)
         set(v) = sp.edit().putLong("quizLastPatrol", v).apply()
+
+    /** 上次后台课程体检时间，与测验运行状态分开限速。 */
+    var courseSweepLastAt: Long
+        get() = sp.getLong("courseSweepLastAt", 0L)
+        set(v) = sp.edit().putLong("courseSweepLastAt", v).apply()
 
     /** 单题停留时间下限（秒），拟人节奏 */
     var quizPerQuestionMin: Int

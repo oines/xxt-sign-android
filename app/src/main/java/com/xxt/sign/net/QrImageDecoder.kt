@@ -14,20 +14,22 @@ import com.google.zxing.qrcode.QRCodeReader
  * 这里只收裸像素，Bitmap 的读取/旋转放在 UI 层，方便单测。
  */
 object QrImageDecoder {
-    private val reader = QRCodeReader()
 
     /** @return 二维码原文；图中没有可识别的二维码时返回 null */
     fun decodePixels(pixels: IntArray, width: Int, height: Int): String? {
         if (width <= 0 || height <= 0 || pixels.size < width * height) return null
+        val source = RGBLuminanceSource(width, height, pixels)
+        val bitmap = BinaryBitmap(HybridBinarizer(source))
+        val reader = QRCodeReader()
+        val fastHints = mapOf(
+            DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+            DecodeHintType.CHARACTER_SET to "UTF-8",
+        )
+        val fast = runCatching { reader.decode(bitmap, fastHints).text }.getOrNull()
+        if (!fast.isNullOrBlank()) return fast
+        reader.reset()
         return runCatching {
-            val source = RGBLuminanceSource(width, height, pixels)
-            val bitmap = BinaryBitmap(HybridBinarizer(source))
-            val hints = mapOf(
-                DecodeHintType.TRY_HARDER to true,
-                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-                DecodeHintType.CHARACTER_SET to "UTF-8",
-            )
-            reader.decode(bitmap, hints).text
+            reader.decode(bitmap, fastHints + (DecodeHintType.TRY_HARDER to true)).text
         }.getOrNull()
     }
 }

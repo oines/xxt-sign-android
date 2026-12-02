@@ -21,7 +21,7 @@ import org.json.JSONObject
 
 /**
  * 签到相关的底层能力：会话、活动发现、单活动提交。
- * 多账号编排在 [SignRunner] 里，那套是按账号逐个处理并支持人工验证码介入的。
+ * 多账号编排和验证码介入统一由 [SignPlanner] 与 [SignFlow] 管理。
  */
 object SignEngine {
 
@@ -34,8 +34,6 @@ object SignEngine {
         val ok: Boolean,
         val status: SignStatus = if (ok) SignStatus.DONE else SignStatus.FAILED
     )
-
-    data class ActivityRef(val aid: String, val courseId: String, val classId: String)
 
     /** 一个进行中的签到/签退活动 */
     data class ActiveActivity(
@@ -112,7 +110,6 @@ object SignEngine {
         coroutineScope {
             courses.map { course ->
                 async(Dispatchers.IO) {
-                    com.xxt.sign.core.Jitter.staggerStart()
                     courseSem.withPermit {
                         val list = runCatching { api.activeList(course.courseId, course.classId) }
                             .getOrDefault(emptyList())
@@ -206,6 +203,11 @@ object SignEngine {
                 "$prefix ｜ 会话已失效（${e.message}），请重新登录该账号",
                 false, SignStatus.FAILED
             )
+        } finally {
+            // QR 可能在 API 内刷新；保留解析出的 enc/rcode，验证码重试才能沿用同一上下文。
+            opt.enc = opt2.enc
+            opt.rcode = opt2.rcode
+            opt.encAt = opt2.encAt
         }
 
         return when (r) {
@@ -223,17 +225,6 @@ object SignEngine {
         }
     }
 
-    // -------------------------------------------------- 兼容旧的批量入口
-
-    /** 旧接口：一次性处理（无人工介入，验证码靠自动解）。巡检服务用。 */
-    suspend fun signAll(accounts: List<Account>, opt: SignOptions, quiet: Boolean = false): List<Outcome> =
-        SignRunner(
-            accounts = accounts,
-            opt = opt,
-            askHuman = { null },
-            quiet = quiet
-        ).run()
-
     suspend fun loginAll(accounts: List<Account>, onEach: (Outcome) -> Unit): List<Outcome> {
         val rs = accounts.map { acc ->
             val (s, err) = sessionFor(acc)
@@ -250,11 +241,5 @@ object SignEngine {
         else Outcome(acc.id, acc.display, "会话有效", true)
     }
 
-    suspend fun locateActivity(acc: Account): ActivityRef? {
-        val (s, _) = sessionFor(acc)
-        if (s == null) return null
-        val found = runCatching { findAllActive(CxApi(s), Settings.courseFilter) }
-            .getOrNull()?.firstOrNull() ?: return null
-        return ActivityRef(found.aid, found.course.courseId, found.course.classId)
-    }
+
 }

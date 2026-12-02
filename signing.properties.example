@@ -1,0 +1,8 @@
+# 本机 Release 签名设置。将此文件复制到 ../sign/signing.properties 后填写真实值。
+# 本工作区的有效路径为 G:/workdir/chaoxing/sign/signing.properties。
+# Gradle 不读取项目根目录下的 signing.properties；不要提交真实签名配置或密钥库。
+# storeFile 建议填写绝对路径；相对路径以 app 目录为基准解析。
+storeFile=G:/workdir/chaoxing/sign/xxt-release-new.jks
+storePassword=填写 keystore 密码
+keyAlias=填写 key alias
+keyPassword=填写 key 密码

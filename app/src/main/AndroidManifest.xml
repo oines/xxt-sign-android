@@ -24,7 +24,7 @@
         android:theme="@style/Theme.XXTSign">
 
         <service
-            android:name=".MonitorService"
+            android:name=".CourseAutomationService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 

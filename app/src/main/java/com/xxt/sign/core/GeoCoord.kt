@@ -88,20 +88,51 @@ object GeoCoord {
     }
 
     /**
-     * 把「用户输入坐标所用的坐标系」换算成学习通使用的 **GCJ-02**。
+     * 把「用户输入坐标所用的坐标系」换算成**学习通平台接受的坐标系**。
      *
-     * - [Settings.COORD_NONE] / [Settings.COORD_GCJ02]：原样返回（不转换）
-     * - [Settings.COORD_WGS84]：做一次 WGS-84 → GCJ-02
-     * - [Settings.COORD_BD09]：做一次 BD-09 → GCJ-02
+     * ## 平台要的是 WGS-84，不是 GCJ-02
      *
-     * **默认 [Settings.COORD_NONE]，也就是完全不纠偏** —— 因为虚拟定位 App 自己可以选
-     * 注入哪种坐标系（WGS-84 / GCJ-02 / BD-09），App 无法可靠推断，猜错就是多转一次
-     * （约 531 米；转两次约 1063 米，正是真机出现过「实际差 100 米却提示超出 1015 米」的成因）。
+     * 真机实测（2026-11-26）：提交 GCJ-02 坐标 `31.889100,118.902199`（离教室 112 米），
+     * 学习通报「超出签到范围 1001 米」。把同样的值当 WGS 转一次 GCJ 后离教室 431 米 ——
+     * 说明**服务端自己会做一次 WGS→GCJ 再算距离**。
+     *
+     * 反之，「原样提交系统 GPS 的 WGS 值」能签到成功。
+     *
+     * 所以这里统一换算到 WGS-84：
+     *
+     * - [Settings.COORD_NONE] / [Settings.COORD_WGS84]：原样（已经是 WGS）
+     * - [Settings.COORD_GCJ02]：GCJ→WGS 反解（平台再转会正好还原成地图上的点）
+     * - [Settings.COORD_BD09]：BD→GCJ→WGS
      */
-    fun toGcj(lat: Double, lon: Double, source: String): LatLng = when (source) {
-        Settings.COORD_WGS84 -> wgsToGcj(lat, lon)
-        Settings.COORD_BD09 -> bd09ToGcj(lat, lon)
+    fun toPlatform(lat: Double, lon: Double, source: String): LatLng = when (source) {
+        Settings.COORD_GCJ02 -> gcjToWgs(lat, lon)
+        Settings.COORD_BD09 -> {
+            val g = bd09ToGcj(lat, lon)
+            gcjToWgs(g.lat, g.lon)
+        }
         else -> LatLng(lat, lon)
+    }
+
+    /**
+     * 兼容旧调用名。语义已经变成「换算到平台坐标系（WGS-84）」。
+     */
+    fun toGcj(lat: Double, lon: Double, source: String): LatLng = toPlatform(lat, lon, source)
+
+    /**
+     * 出站换算：把「已归一化成 WGS-84 的坐标」按 [Settings.submitForm] 变成**最终要发出去的值**。
+     *
+     * @param wgs      归一化后的 WGS-84 坐标
+     * @param original 用户/系统给的原始值（[Settings.SUBMIT_RAW] 时原样发这个）
+     * @param form     [Settings.submitForm]
+     *
+     * 默认 [Settings.SUBMIT_WGS] 直接发 WGS —— 实测学习通会自己转 GCJ 再算距离。
+     * 留出 [Settings.SUBMIT_GCJ] / [Settings.SUBMIT_RAW] 是为了做对照实验：
+     * 同一份坐标三种发法各签一次，哪个能成就是最终答案。
+     */
+    fun applySubmitForm(wgs: LatLng, original: LatLng, form: String): LatLng = when (form) {
+        Settings.SUBMIT_GCJ -> wgsToGcj(wgs.lat, wgs.lon)
+        Settings.SUBMIT_RAW -> original
+        else -> wgs
     }
 
     private const val PI = 3.141592653589793

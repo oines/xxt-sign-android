@@ -3,11 +3,7 @@ package com.xxt.sign.net
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import com.xxt.sign.core.LogStore
@@ -22,8 +18,6 @@ class SignOptions(
     var enc: String? = null,
     var aid: String? = null,
     var location: SignLocation? = null,
-    var photoBytes: ByteArray? = null,
-    var objectId: String? = null,
     /** 人机验证通过后拿到的 validate，签到时要回传 */
     var validate: String? = null,
     /**
@@ -49,8 +43,6 @@ class SignOptions(
         enc = enc,
         aid = aid,
         location = location,
-        photoBytes = photoBytes,
-        objectId = objectId,
         validate = v,
         rcode = rcode,
         courseFilter = courseFilter,
@@ -285,6 +277,39 @@ class CxApi(private val s: CxSession) {
                 ?.takeIf { it.isNotBlank() }
         }
 
+    /**
+     * 如果动态二维码刷新了 enc，同步更新预签到要带回的 rcode。
+     * 普通结构化 QR 支持 SIGNIN:...、URL query 和裸 query；无法识别的原文保持不变。
+     */
+    private fun rcodeWithEnc(rawRcode: String?, newEnc: String): String? {
+        if (rawRcode.isNullOrBlank()) return rawRcode
+        val queryStart = when {
+            rawRcode.startsWith("SIGNIN:", ignoreCase = true) -> rawRcode.indexOf(':') + 1
+            rawRcode.contains('?') -> rawRcode.indexOf('?') + 1
+            rawRcode.contains('=') -> 0
+            else -> return rawRcode
+        }
+        val prefix = rawRcode.substring(0, queryStart)
+        val queryAndFragment = rawRcode.substring(queryStart)
+        val fragmentIndex = queryAndFragment.indexOf('#')
+        val query = if (fragmentIndex >= 0) queryAndFragment.substring(0, fragmentIndex) else queryAndFragment
+        val fragment = if (fragmentIndex >= 0) queryAndFragment.substring(fragmentIndex) else ""
+        var replaced = false
+        val pairs = query.split('&').map { pair ->
+            val equals = pair.indexOf('=')
+            val key = if (equals >= 0) dec(pair.substring(0, equals)) else dec(pair)
+            if (key.equals("enc", ignoreCase = true)) {
+                replaced = true
+                val originalKey = if (equals >= 0) pair.substring(0, equals) else pair
+                "$originalKey=${enc(newEnc)}"
+            } else {
+                pair
+            }
+        }.toMutableList()
+        if (!replaced) pairs += "enc=${enc(newEnc)}"
+        return prefix + pairs.joinToString("&") + fragment
+    }
+
     // ------------------------------------------------------------ 签到动作
 
     /**
@@ -381,15 +406,49 @@ class CxApi(private val s: CxSession) {
             .takeIf { it != 0 } ?: (info?.intAny("ifphoto", "ifPhoto") ?: 0)
         // ifopenAddress 只在 getPPTActiveInfo 里，且是全小写
         val needAddress = info?.intAny("ifopenAddress") == 1 || otherId == TYPE_LOCATION
+        // 二维码/手势/签到码/位置由 otherId 明确标识。ifPhoto 在这些活动中
+        // 也可能被服务端置位，不能仅凭这个辅助字段覆盖活动类型。
+        if (otherId != TYPE_QRCODE && otherId != TYPE_GESTURE && otherId != TYPE_CODE &&
+            otherId != TYPE_LOCATION && ifPhoto == 1
+        ) {
+            return SignOutcome.Blocked("此活动要求本人现场拍照；图片代传功能已移除，请本人在学习通完成")
+        }
 
         // 定位：地址校验类活动拿不到坐标就**不提交**（页面也是直接不提交）。
         // 绝不能用 -1,-1 硬发一次，那只是白白用掉一次签到机会。
         val loc = opt.location ?: runCatching { locationOf(detail, aid) }.getOrNull()
         if (loc == null && needAddress) {
-            return SignOutcome.Blocked("拿不到定位，无法签到：该活动要求位置校验，请先在「位置设置」填坐标")
+            return SignOutcome.Blocked("拿不到定位，无法签到：请检查位置签到设置和定位权限")
         }
 
-        if (opt.validate.isNullOrBlank()) {
+        var qrEnc: String? = null
+        var qrRefreshed = false
+        if (otherId == TYPE_QRCODE) {
+            val previousEnc = opt.enc?.takeIf { it.isNotBlank() }
+            val ttlMs = (info?.optInt("ewmRefreshTime", 0) ?: 0) * 1000L
+            val stale = ttlMs > 0 && opt.encAt > 0 &&
+                System.currentTimeMillis() - opt.encAt > ttlMs
+            val needsRefresh = previousEnc == null || stale
+            val resolvedEnc = if (needsRefresh) refreshQRCode(aid) else previousEnc
+            if (resolvedEnc.isNullOrBlank()) {
+                val message = if (stale) {
+                    "二维码已过期且无法刷新，请重新扫一次大屏二维码"
+                } else {
+                    "二维码签到拿不到 enc：请用「扫码签到」重新扫一次大屏二维码"
+                }
+                return SignOutcome.Blocked(message)
+            }
+            // Even if the server repeats the same value, a stale QR must establish a new preSign context.
+            qrRefreshed = needsRefresh
+            qrEnc = resolvedEnc
+            opt.enc = resolvedEnc
+            opt.encAt = System.currentTimeMillis()
+            opt.rcode = rcodeWithEnc(opt.rcode, resolvedEnc)
+        }
+
+        // 动态二维码换了 enc 时，必须先用包含同一 enc 的 rcode 重做预签到；
+        // 普通人工验证码重试仍复用原上下文，只有二维码本身过期并刷新时才重新预签。
+        if (opt.validate.isNullOrBlank() || qrRefreshed) {
             val pre = preSign(courseId, classId, detail, opt.rcode, opt.appType)
             if (!pre.isNullOrBlank()) {
                 return if (SignResponse.isCaptcha(pre)) SignOutcome.NeedCaptcha(pre)
@@ -402,22 +461,8 @@ class CxApi(private val s: CxSession) {
 
         when {
             otherId == TYPE_QRCODE -> {
-                // enc 只存在于二维码里（signDetail 不下发），所以只能来自扫码或 refreshQRCode。
-                // 时效看 getPPTActiveInfo 的 ewmRefreshTime（实测 5 / 10 / 20 秒）：
-                // 扫到的 enc 已经超过这个时长就先去问服务端要一份新的。
-                val scanned = opt.enc?.takeIf { it.isNotBlank() }
-                val ttlMs = (info?.optInt("ewmRefreshTime", 0) ?: 0) * 1000L
-                val stale = ttlMs > 0 && opt.encAt > 0 &&
-                    System.currentTimeMillis() - opt.encAt > ttlMs
-                val e = when {
-                    scanned == null -> refreshQRCode(aid)
-                    !opt.validate.isNullOrBlank() || stale -> refreshQRCode(aid) ?: scanned
-                    else -> scanned
-                }
-                if (e.isNullOrBlank()) {
-                    return SignOutcome.Blocked("二维码签到拿不到 enc：请用「扫码签到」重新扫一次大屏二维码")
-                }
-                extras["enc"] = e
+                // 与 preSign 使用的 rcode 保持同一 enc，避免提交新 enc 却预签到旧 rcode。
+                extras["enc"] = qrEnc.orEmpty()
             }
 
             otherId == TYPE_GESTURE || otherId == TYPE_CODE -> {
@@ -434,12 +479,6 @@ class CxApi(private val s: CxSession) {
                 com.xxt.sign.core.Jitter.betweenRequests()
             }
 
-            ifPhoto == 1 -> {
-                val oid = opt.objectId?.takeIf { it.isNotBlank() }
-                    ?: opt.photoBytes?.let { uploadPhoto(it) }
-                    ?: return SignOutcome.Blocked("拍照签到需要图片，请在「拍照签到图片」里选一张")
-                extras["objectId"] = oid
-            }
         }
 
         val params = submitParams(detail, courseId, signCode, opt, loc)
@@ -500,20 +539,26 @@ class CxApi(private val s: CxSession) {
      *
      * 实测结论（54 个真实活动）：教师端的 `locationLatitude` / `locationLongitude`
      * **全部为空**，只有 `locationText` 地址文本。距离由服务端算，客户端只负责报出自己的坐标。
-     * 所以只能靠手机定位或用户预置坐标；拿不到就返回 null，让上层明确报错。
+     * 位置签到只读取用户预置坐标；没有有效坐标时返回 null，让上层明确报错。
      */
     suspend fun locationOf(detail: JSONObject, aid: String): SignLocation? {
         val info = runCatching { pptActiveInfo(aid) }.getOrNull()
         val address = info?.strAny("locationText").orEmpty()
             .ifBlank { detail.strAny("locationText") }
 
-        fun ok(v: String?) = !v.isNullOrBlank() && v != "-1" && v != "0" && v != "-1.0" && v != "0.0"
+        fun validPair(latText: String, lonText: String): Boolean {
+            val lat = latText.toDoubleOrNull() ?: return false
+            val lon = lonText.toDoubleOrNull() ?: return false
+            if (!lat.isFinite() || !lon.isFinite()) return false
+            if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return false
+            return !(lat == -1.0 && lon == -1.0)
+        }
 
         val lat = info?.strAny("locationLatitude", "latitude").orEmpty()
             .ifBlank { detail.strAny("locationLatitude", "latitude") }
         val lon = info?.strAny("locationLongitude", "longitude").orEmpty()
             .ifBlank { detail.strAny("locationLongitude", "longitude") }
-        if (ok(lat) && ok(lon)) {
+        if (validPair(lat, lon)) {
             // 服务端给了教师标注点：直接用它，距离必然在范围内。
             LogStore.add("[签到] 位置：采用服务端返回的教师坐标 $lat,$lon", true)
             return SignLocation(address, lat, lon)
@@ -521,68 +566,28 @@ class CxApi(private val s: CxSession) {
 
         val s = com.xxt.sign.core.Settings
 
-        // ===== 模式一：使用当前位置（系统 GPS 自动取，**原样提交，不做任何换算**） =====
-        //
-        // ## 为什么不再转成 GCJ-02
-        //
-        // 曾经在这里无条件做一次 WGS→GCJ（理由是「系统 GPS 恒为 WGS」）。但真机实测推翻了它：
-        //
-        //   系统 GPS 原始(WGS)  31.891270, 118.896994  离教室 652 米
-        //   转一次后(GCJ)       31.889088, 118.902002  离教室 131 米   ← 更近了
-        //
-        // 而提交这个「更近」的 GCJ 值，学习通反而报**超出范围**。只有一种解释：
-        // **学习通服务端自己会把收到的坐标当 WGS 转成 GCJ**，我们再转一次就是双重偏移，
-        // 131 米被拉到 662 米量级，正是历史上「实际差 100 米却提示超出 1015 米」的成因。
-        //
-        // 所以现在：系统给什么就提交什么。若日后证实服务端不转换，再改回来。
-        if (s.useCurrentLocation) {
-            val fix = com.xxt.sign.core.LocationHelper.current(
-                com.xxt.sign.App.ctx,
-                timeoutMs = 12_000L,
-                acceptCachedImmediately = true,
-                useCache = true
-            )
-            if (fix != null) {
-                val rawLat = fix.location.latitude
-                val rawLon = fix.location.longitude
-                val plat = String.format(java.util.Locale.US, "%.6f", rawLat)
-                val plon = String.format(java.util.Locale.US, "%.6f", rawLon)
-                LogStore.add(
-                    "[签到] 位置：使用当前位置（${fix.provider} 精度${fix.accuracy}m${if (fix.fromCache) " 缓存" else ""}）" +
-                        " 原样提交 $plat,$plon（不做坐标换算）",
-                    true
-                )
-                return SignLocation(address.ifBlank { s.address }, plat, plon)
-            }
-            // 拿不到实时定位：继续往下走，退回手动坐标，避免整次签到失败
-            LogStore.add("[签到] 位置：使用当前位置失败，退回手动坐标", false)
-        }
+        // 只使用用户配置的手动坐标（按 coordSource 解释坐标系）。
+        val uLat = s.latitude
+        val uLon = s.longitude
+        if (validPair(uLat, uLon)) {
 
-        // ===== 模式二：使用用户填写的坐标（按 coordSource 解释它是什么坐标系） =====
-        val uLat = s.latitude.ifBlank { s.lastGoodLat }
-        val uLon = s.longitude.ifBlank { s.lastGoodLon }
-        if (ok(uLat) && ok(uLon)) {
-            val uAddr = com.xxt.sign.core.Settings.address.ifBlank { address }
-
-            // 按用户声明的坐标系把输入值换成学习通使用的 GCJ-02。
-            // 默认 coordSource = none → 原样提交，绝不多转。
-            // 存储里永远保留用户看到/填写的原始值，所以反复保存不会累加偏移。
+            // 两步走，语义清晰：
+            //   ① 归一化：按 coordSource 把输入解释成 WGS-84（toPlatform）
+            //   ② 出站：按 submitForm 决定最终发 WGS 还是 GCJ（applySubmitForm）
+            // 存储里永远保留用户填写的原始值，反复保存不会累加偏移。
             val src = s.coordSource
+            val form = s.submitForm
             var plat = uLat
             var plon = uLon
             val rawLatD = uLat.toDoubleOrNull()
             val rawLonD = uLon.toDoubleOrNull()
-            if (rawLatD != null && rawLonD != null && src != com.xxt.sign.core.Settings.COORD_NONE) {
-                val g = com.xxt.sign.core.GeoCoord.toGcj(rawLatD, rawLonD, src)
-                if (g.lat != rawLatD || g.lon != rawLonD) {
-                    plat = String.format(java.util.Locale.US, "%.6f", g.lat)
-                    plon = String.format(java.util.Locale.US, "%.6f", g.lon)
-                    val moved = com.xxt.sign.core.GeoCoord.distanceMeters(rawLatD, rawLonD, g.lat, g.lon)
-                    LogStore.add(
-                        "[签到] 坐标换算（${s.coordSourceLabel(src)}）：$uLat,$uLon" +
-                            " → $plat,$plon（位移 ${"%.0f".format(java.util.Locale.US, moved)} 米）",
-                        true
-                    )
+            if (rawLatD != null && rawLonD != null) {
+                val original = com.xxt.sign.core.GeoCoord.LatLng(rawLatD, rawLonD)
+                val wgs = com.xxt.sign.core.GeoCoord.toPlatform(rawLatD, rawLonD, src)
+                val out = com.xxt.sign.core.GeoCoord.applySubmitForm(wgs, original, form)
+                if (out.lat != rawLatD || out.lon != rawLonD) {
+                    plat = String.format(java.util.Locale.US, "%.6f", out.lat)
+                    plon = String.format(java.util.Locale.US, "%.6f", out.lon)
                 }
             }
 
@@ -590,42 +595,15 @@ class CxApi(private val s: CxSession) {
             // 只有这一行能证明 App 到底提交了什么（是原样、还是被换算过）。
             LogStore.add(
                 "[签到] 位置：提交 $plat,$plon" +
-                    "（填写值=$uLat,$uLon，来源=${if (s.latitude.isNotBlank()) "设置/手动填写" else "上次成功坐标"}，" +
-                    "坐标系=${s.coordSourceLabel(src)}）" +
+                    "（填写值=$uLat,$uLon，坐标系=${s.coordSourceLabel(src)}，" +
+                    "提交形式=${s.submitFormLabel(form)}，" +
+                    "来源=手动填写）" +
                     if (address.isNotBlank()) " 地址=$address" else "",
                 true
             )
-            return SignLocation(uAddr, plat, plon)
+            return SignLocation(address, plat, plon)
         }
         return null
-    }
-
-    /** 上传图片到超星云盘，拿到 objectId（拍照签到用） */
-    suspend fun uploadPhoto(bytes: ByteArray): String? = withContext(Dispatchers.IO) {
-        runCatching {
-            // token 接口返回的是 JSON：{"result":true,"_token":"0e55..."}
-            // 把整串 JSON 当 token 用必然拿不到 objectId，必须取 _token 字段。
-            val raw = c.get("https://pan-yz.chaoxing.com/api/token/uservalid").body.trim()
-            val token = runCatching { JSONObject(raw).optString("_token") }.getOrNull()
-                ?.takeIf { it.isNotBlank() }
-                ?: raw.trim('"').takeIf { !it.contains('{') }
-                ?: return@runCatching null
-            if (token.isBlank()) return@runCatching null
-
-            val body = MultipartBody.Builder().setType(MultipartBody.FORM)
-                .addFormDataPart("file", "1.png", bytes.toRequestBody("image/png".toMediaType()))
-                .addFormDataPart("puid", s.uid)
-                // 拼图 token 不仅要拼在 URL 上，表单里也要带一份
-                .addFormDataPart("_token", token)
-                .build()
-            val req = Request.Builder()
-                .url("https://pan-yz.chaoxing.com/upload?_from=mobilelearn&_token=${enc(token)}")
-                .post(body)
-                .header("User-Agent", Http.UA)
-                .build()
-            val r = c.exec(req)
-            JSONObject(r.body).optString("objectId").takeIf { it.isNotBlank() }
-        }.getOrNull()
     }
 
     companion object {

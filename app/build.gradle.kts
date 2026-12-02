@@ -1,6 +1,18 @@
-﻿plugins {
+﻿import java.util.Properties
+
+plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+val releaseSigningFile = rootProject.file("../sign/signing.properties")
+val releaseSigningRequested = gradle.startParameter.taskNames.any { it.contains("release", ignoreCase = true) }
+val releaseSigningProperties = Properties()
+if (releaseSigningFile.isFile) {
+    releaseSigningFile.inputStream().use { releaseSigningProperties.load(it) }
+}
+if (releaseSigningRequested && !releaseSigningFile.isFile) {
+    throw GradleException("Release 签名配置缺失：请将项目根目录 signing.properties.example 复制到 ../sign/signing.properties（${releaseSigningFile.absolutePath}）并填入签名信息")
 }
 
 android {
@@ -12,12 +24,29 @@ android {
         applicationId = "com.xxt.sign"
         minSdk = 24
         targetSdk = 34
-        versionCode = 66
-        versionName = "1.13.0"
+        versionCode = 76
+        versionName = "1.14.1"
+    }
+
+    signingConfigs {
+        create("release") {
+            if (releaseSigningFile.isFile) {
+                val keystorePath = releaseSigningProperties.getProperty("storeFile")
+                    ?: throw GradleException("${releaseSigningFile.absolutePath} 缺少 storeFile")
+                storeFile = file(keystorePath)
+                storePassword = releaseSigningProperties.getProperty("storePassword")
+                    ?: throw GradleException("${releaseSigningFile.absolutePath} 缺少 storePassword")
+                keyAlias = releaseSigningProperties.getProperty("keyAlias")
+                    ?: throw GradleException("${releaseSigningFile.absolutePath} 缺少 keyAlias")
+                keyPassword = releaseSigningProperties.getProperty("keyPassword")
+                    ?: throw GradleException("${releaseSigningFile.absolutePath} 缺少 keyPassword")
+            }
+        }
     }
 
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }

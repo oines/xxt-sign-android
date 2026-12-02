@@ -8,6 +8,8 @@ import com.xxt.sign.sign.SignEngine
 import com.xxt.sign.study.StudyApi
 import com.xxt.sign.study.StudyCheckStore
 import com.xxt.sign.study.StudyCourse
+import com.xxt.sign.study.CourseRunQueue
+import com.xxt.sign.CourseAutomationService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -154,6 +156,10 @@ object QuizRunManager {
             chapterSelection.isEmpty() || !chapterSelection[it.key].isNullOrEmpty()
         }
         if (runCourses.isEmpty()) return
+
+        // 测验任务独占执行期间，停止刷课队列和其后台体检服务。
+        CourseRunQueue.pauseAll()
+        CourseAutomationService.stop(App.ctx)
 
         val id = ++runId
         answerOverrides.clear()
