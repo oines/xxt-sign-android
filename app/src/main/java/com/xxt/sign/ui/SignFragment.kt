@@ -6,14 +6,18 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.journeyapps.barcodescanner.ScanContract
@@ -34,9 +38,11 @@ import com.xxt.sign.net.CxSession
 import com.xxt.sign.net.QrImageDecoder
 import com.xxt.sign.net.QrPayload
 import com.xxt.sign.net.QrParser
+import com.xxt.sign.sign.ImPushManager
 import com.xxt.sign.sign.SignEngine
 import com.xxt.sign.sign.SignFlow
 import com.xxt.sign.sign.SignPlanner
+import com.xxt.sign.sign.SignPushService
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -55,6 +61,15 @@ class SignFragment : Fragment() {
     private val adapter = StatusAdapter()
     private var running = false
     private var pendingLocationAction: (() -> Unit)? = null
+
+    /** 程序化改「接收通知」开关时，不要触发真正的启停副作用 */
+    private var updatingImSwitch = false
+
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) toast("没给通知权限：后台提醒不会出现，签到页的卡片不受影响")
+    }
 
     /** 结果累积，供列表滚动展示 */
     private val results = mutableListOf<StatusItem>()
@@ -153,12 +168,43 @@ class SignFragment : Fragment() {
         b.btnPickAccounts.setOnClickListener { showAccountPicker() }
         b.btnPickCourses.setOnClickListener { showCoursePicker() }
         b.btnLocation.setOnClickListener { showLocationDialog(null) }
+
+        b.swImPush.setOnCheckedChangeListener { _, checked ->
+            if (updatingImSwitch) return@setOnCheckedChangeListener
+            onToggleImPush(checked)
+        }
+        b.btnPushSign.setOnClickListener { signFromPushCard() }
+        b.btnPushIgnore.setOnClickListener { dismissPushCard() }
+
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch {
+                    ImPushManager.status.collect { refreshImPushUi() }
+                }
+                launch {
+                    // 这里只当「有变化」的触发器用：卡片内容从 peekPending() 读，
+                    // 已被用户处理掉的推送不会再冒出来
+                    ImPushManager.events.collect { refreshPushCard() }
+                }
+            }
+        }
+
         refreshHeader()
     }
 
     override fun onResume() {
         super.onResume()
         refreshHeader()
+        reconnectPushIfNeeded()
+    }
+
+    /** 刷课账号换了 / 上次连失败了：回到签到页时顺手重连一次 */
+    private fun reconnectPushIfNeeded() {
+        if (!Settings.imPushEnabled || !isAdded) return
+        val account = ImPushManager.studyAccount() ?: return
+        val st = ImPushManager.status.value
+        if (st.accountId == account.id && st.state != ImPushManager.State.ERROR) return
+        SignPushService.start(requireContext())
     }
 
     override fun onDestroyView() {
@@ -497,10 +543,10 @@ class SignFragment : Fragment() {
 
     private fun showCoordSourcePicker(onPicked: (() -> Unit)? = null) {
         val options = listOf(
-            Settings.COORD_NONE to "原样 · 不转换",
-            Settings.COORD_GCJ02 to "GCJ-02 · 高德/腾讯地图坐标",
-            Settings.COORD_WGS84 to "WGS-84 · GPS 原始坐标",
-            Settings.COORD_BD09 to "BD-09 · 百度地图坐标"
+            Settings.COORD_NONE to "原样 · 认为已经是 GCJ-02（地图坐标）",
+            Settings.COORD_GCJ02 to "GCJ-02 · 高德/腾讯地图坐标（不转换）",
+            Settings.COORD_WGS84 to "WGS-84 · GPS 原始坐标（提交前转 GCJ-02）",
+            Settings.COORD_BD09 to "BD-09 · 百度地图坐标（提交前转 GCJ-02）"
         )
         val index = options.indexOfFirst { it.first == Settings.coordSource }.coerceAtLeast(0)
         MaterialAlertDialogBuilder(requireContext())
@@ -515,36 +561,35 @@ class SignFragment : Fragment() {
             .show()
     }
 
-    private fun showSubmitFormPicker(onPicked: (() -> Unit)? = null) {
-        val options = listOf(
-            Settings.SUBMIT_WGS to "WGS-84 · 推荐",
-            Settings.SUBMIT_GCJ to "GCJ-02 · 地图坐标",
-            Settings.SUBMIT_RAW to "原样 · 排查用"
-        )
-        val index = options.indexOfFirst { it.first == Settings.submitForm }.coerceAtLeast(0)
-        MaterialAlertDialogBuilder(requireContext())
-            .setTitle("提交给学习通的坐标形式")
-            .setSingleChoiceItems(options.map { it.second }.toTypedArray(), index) { dialog, which ->
-                Settings.submitForm = options[which].first
-                dialog.dismiss()
-                onPicked?.invoke()
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
     private fun showLocationDialog(then: (() -> Unit)?) {
         val form = DialogLocationBinding.inflate(layoutInflater)
         form.etLat.setText(Settings.latitude)
         form.etLon.setText(Settings.longitude)
-        fun render() {
+
+        fun renderCoordSource() {
             form.btnCoordSource.text = "输入坐标系：${Settings.coordSourceShortLabel()}"
-            form.btnSubmitForm.text = "提交坐标：${Settings.submitFormShortLabel()}"
+            renderCoordHint(form)
         }
+
+        fun renderMode() {
+            val useCurrent = form.swUseCurrent.isChecked
+            form.tilLat.isEnabled = !useCurrent
+            form.tilLon.isEnabled = !useCurrent
+            form.tvUseCurrentHint.text = if (useCurrent) {
+                "签到时实时取定位（最多等 15 秒），换算到 GCJ-02 后原样提交；取不到会回退到下面的手填坐标。"
+            } else {
+                "关着：用下面手填的坐标，按所选坐标系换算到 GCJ-02 后原样提交。"
+            }
+            renderCoordHint(form)
+        }
+
+        form.swUseCurrent.isChecked = Settings.useCurrentLocation
+        form.swUseCurrent.setOnCheckedChangeListener { _, _ -> renderMode() }
         form.btnPickFavorite.setOnClickListener { showFavoriteLocations(form) }
         form.btnSaveFavorite.setOnClickListener { saveFavoriteLocation(form) }
-        form.btnCoordSource.setOnClickListener { showCoordSourcePicker { render() } }
-        form.btnSubmitForm.setOnClickListener { showSubmitFormPicker { render() } }
+        form.btnCoordSource.setOnClickListener { showCoordSourcePicker { renderCoordSource() } }
+        form.etLat.doAfterTextChanged { renderCoordHint(form) }
+        form.etLon.doAfterTextChanged { renderCoordHint(form) }
         form.btnTestLocation.setOnClickListener {
             runWithLocationPermission {
                 form.tvLocTest.visibility = View.VISIBLE
@@ -557,7 +602,10 @@ class SignFragment : Fragment() {
                 }
             }
         }
-        render()
+
+        renderCoordSource()
+        renderMode()
+
         val dialog = MaterialAlertDialogBuilder(requireContext())
             .setTitle("位置签到")
             .setView(form.root)
@@ -568,22 +616,51 @@ class SignFragment : Fragment() {
             dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
                 val latText = form.etLat.text?.toString()?.trim().orEmpty()
                 val lonText = form.etLon.text?.toString()?.trim().orEmpty()
-                val lat = latText.toDoubleOrNull()
-                val lon = lonText.toDoubleOrNull()
-                val invalidLat = latText.isBlank() || lat == null || !lat.isFinite() || lat !in -90.0..90.0
-                val invalidLon = lonText.isBlank() || lon == null || !lon.isFinite() || lon !in -180.0..180.0
-                form.tilLat.error = if (invalidLat) "请输入 -90 至 90 的纬度" else null
-                form.tilLon.error = if (invalidLon) "请输入 -180 至 180 的经度" else null
-                if (invalidLat || invalidLon) return@setOnClickListener
+                val useCurrent = form.swUseCurrent.isChecked
+                if (!useCurrent) {
+                    val lat = latText.toDoubleOrNull()
+                    val lon = lonText.toDoubleOrNull()
+                    val invalidLat = latText.isBlank() || lat == null || !lat.isFinite() || lat !in -90.0..90.0
+                    val invalidLon = lonText.isBlank() || lon == null || !lon.isFinite() || lon !in -180.0..180.0
+                    form.tilLat.error = if (invalidLat) "请输入 -90 至 90 的纬度，或打开「使用当前位置」" else null
+                    form.tilLon.error = if (invalidLon) "请输入 -180 至 180 的经度，或打开「使用当前位置」" else null
+                    if (invalidLat || invalidLon) return@setOnClickListener
+                }
+                Settings.useCurrentLocation = useCurrent
                 Settings.latitude = latText
                 Settings.longitude = lonText
                 dialog.dismiss()
                 refreshHeader()
-                showStatus("手动坐标已保存")
+                showStatus(
+                    if (useCurrent) "位置设置已保存：签到时取当前位置（GCJ-02）"
+                    else "位置设置已保存：${Settings.coordSourceShortLabel()} → GCJ-02"
+                )
                 then?.invoke()
             }
         }
         dialog.show()
+    }
+
+    /** 把「实际会提交什么」算给用户看：拿地图一对就知道坐标系选得对不对 */
+    private fun renderCoordHint(form: DialogLocationBinding) {
+        if (!isAdded) return
+        val useCurrent = form.swUseCurrent.isChecked
+        val hint = if (useCurrent) {
+            "签到时取当前位置 → 换算到 GCJ-02 → 原样提交"
+        } else {
+            val latText = form.etLat.text?.toString()?.trim().orEmpty()
+            val lonText = form.etLon.text?.toString()?.trim().orEmpty()
+            val loc = CxApi.resolveGcjLocation(latText, lonText, Settings.coordSource)
+            if (loc == null) {
+                ""
+            } else {
+                val same = loc.lat == latText && loc.lon == lonText
+                "将提交：${loc.lat}, ${loc.lon}（GCJ-02" +
+                    (if (same) "，就是填的这两个数" else "，已按 ${Settings.coordSourceShortLabel()} 换算") + "）"
+            }
+        }
+        form.tvCoordHint.visibility = if (hint.isBlank()) View.GONE else View.VISIBLE
+        form.tvCoordHint.text = hint
     }
 
     private fun saveFavoriteLocation(form: DialogLocationBinding) {
@@ -645,12 +722,13 @@ class SignFragment : Fragment() {
         list.adapter = adapter
         list.setOnItemClickListener { _, _, position, _ ->
             val favorite = favorites.getOrNull(position) ?: return@setOnItemClickListener
+            Settings.coordSource = favorite.coordSource
             form.etLat.setText(favorite.latitude)
             form.etLon.setText(favorite.longitude)
-            Settings.coordSource = favorite.coordSource
             form.tilLat.error = null
             form.tilLon.error = null
             form.btnCoordSource.text = "输入坐标系：${Settings.coordSourceShortLabel()}"
+            renderCoordHint(form)
             dialog.dismiss()
         }
         list.setOnItemLongClickListener { _, _, position, _ ->
@@ -764,10 +842,11 @@ class SignFragment : Fragment() {
         return v
     }
 
-    private fun locSummary(): String = if (Settings.latitude.isNotBlank() && Settings.longitude.isNotBlank()) {
-        "${Settings.latitude}, ${Settings.longitude} · ${Settings.coordSourceShortLabel()}"
-    } else {
-        "未设置"
+    private fun locSummary(): String = when {
+        Settings.useCurrentLocation -> "使用当前位置（签到时取实时定位 → GCJ-02）"
+        Settings.latitude.isNotBlank() && Settings.longitude.isNotBlank() ->
+            "${Settings.latitude}, ${Settings.longitude} · ${Settings.coordSourceShortLabel()}"
+        else -> "未设置"
     }
 
     private fun courseSummary(): String =
@@ -783,8 +862,127 @@ class SignFragment : Fragment() {
         }
         b.tvCourses.text = "课堂范围：${courseSummary()}"
         b.tvLocation.text = "位置签到：${locSummary()}"
+        refreshImPushUi()
+        refreshPushCard()
         b.btnPickAccounts.text = if (Settings.signAccountIds.isEmpty()) "选择账号" else "账号 ${picked.size}"
         b.btnPickCourses.text = if (Settings.courseFilter.isEmpty()) "全部课堂" else "课堂 ${Settings.courseFilter.size}"
+    }
+
+    // ------------------------------------------------------ 推送通道（环信 IM）
+
+    /**
+     * 「接收通知」开关。
+     *
+     * 通道只接**刷课页选中的那个账号**（[Settings.studyAccountId]）：
+     * 一条环信长连接只能登一个 IM 账号，一个 IM 账号也只能收到自己课堂的推送。
+     */
+    private fun onToggleImPush(enabled: Boolean) {
+        if (enabled) {
+            val account = ImPushManager.studyAccount()
+            if (account == null) {
+                setImSwitchChecked(false)
+                toast(
+                    if (Settings.studyAccountId.isBlank()) {
+                        "先在「刷课」页选一个账号，推送通道要用它登录环信"
+                    } else {
+                        "刷课账号已被删除，请重新选择"
+                    }
+                )
+                return
+            }
+            if (!account.hasSession) {
+                setImSwitchChecked(false)
+                toast("刷课账号还没有登录态，先去「账号」页登录")
+                return
+            }
+            Settings.imPushEnabled = true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(
+                    requireContext(), Manifest.permission.POST_NOTIFICATIONS
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            SignPushService.start(requireContext())
+            showStatus("正在连接推送通道（${account.display}）…")
+        } else {
+            Settings.imPushEnabled = false
+            SignPushService.stop(requireContext())
+            ImPushManager.clearPending()
+            showStatus("已关闭推送通道")
+        }
+        refreshImPushUi()
+        refreshPushCard()
+    }
+
+    private fun setImSwitchChecked(checked: Boolean) {
+        val binding = _b ?: return
+        updatingImSwitch = true
+        binding.swImPush.isChecked = checked
+        updatingImSwitch = false
+    }
+
+    private fun refreshImPushUi() {
+        val binding = _b ?: return
+        val st = ImPushManager.status.value
+        val enabled = Settings.imPushEnabled
+        if (binding.swImPush.isChecked != enabled) setImSwitchChecked(enabled)
+        val account = ImPushManager.studyAccount()
+        binding.tvImPushState.text = when {
+            !enabled -> "推送通道：未开启（用刷课账号收通知）"
+            st.state != ImPushManager.State.STOPPED -> "推送通道：${st.detail}"
+            account == null -> "推送通道：没有可用的刷课账号"
+            else -> "推送通道：等待连接（${account.display}）"
+        }
+    }
+
+    /** 推送卡片：只读 [ImPushManager.peekPending]，用户处理掉就自然消失 */
+    private fun refreshPushCard() {
+        val binding = _b ?: return
+        val ev = ImPushManager.peekPending()
+        if (ev == null) {
+            binding.cardPush.visibility = View.GONE
+            return
+        }
+        val d = ev.detected
+        binding.cardPush.visibility = View.VISIBLE
+        binding.tvPushTitle.text =
+            (if (d.isSignOut) "新签退 · " else "新签到 · ") + d.courseName
+        val time = java.text.SimpleDateFormat("HH:mm", Locale.getDefault())
+            .format(java.util.Date(ev.receivedAt))
+        binding.tvPushMeta.text = buildString {
+            append(d.label)
+            append(" · 来自 ").append(ev.sourceAccountName)
+            append(" · ").append(time)
+            if (ev.notice.subTitle.isNotBlank()) append(" · ").append(ev.notice.subTitle)
+        }
+        val names = d.accountNames
+        binding.tvPushTargets.text = when {
+            names.isEmpty() -> "还没有可签到的账号"
+            names.size <= 3 -> "将对 ${names.joinToString("、")} 执行"
+            else -> "将对 ${names.take(3).joinToString("、")} 等 ${names.size} 个账号执行"
+        }
+    }
+
+    private fun signFromPushCard() {
+        val ev = ImPushManager.peekPending() ?: return
+        // 这里才消费：在此之前（旋转、切 Tab）卡片都还能回来
+        ImPushManager.consumePending(ev.detected.aid)
+        refreshPushCard()
+        showStatus("推送触发：${ev.detected.title}")
+        handlePicked(ev.detected)
+    }
+
+    private fun dismissPushCard() {
+        ImPushManager.clearPending()
+        refreshPushCard()
+        showStatus("已忽略这次推送")
+    }
+
+    /** 从通知点进来时刷新一次卡片（MainActivity 在 onNewIntent 里调） */
+    fun onPushIntentArrived() {
+        refreshPushCard()
+        refreshImPushUi()
     }
 
     private fun showStatus(text: String) {

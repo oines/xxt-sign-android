@@ -1,4 +1,4 @@
-﻿import java.util.Properties
+import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -24,8 +24,14 @@ android {
         applicationId = "com.xxt.sign"
         minSdk = 24
         targetSdk = 34
-        versionCode = 76
-        versionName = "1.14.1"
+        versionCode = 77
+        versionName = "1.15.0-beta1"
+
+        // 环信 IM SDK 自带 4 个 ABI 的原生库（未压缩 14.5 MB）。只保留 arm64-v8a：
+        // 现在在用的机器都是 64 位，x86/x86_64 只是模拟器用，armeabi-v7a 是 32 位老机。
+        ndk {
+            abiFilters.add("arm64-v8a")
+        }
     }
 
     signingConfigs {
@@ -90,6 +96,9 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("org.jsoup:jsoup:1.18.3")
+
+    // 环信 IM（学习通官方秒弹用的就是它）：只为「签到推送秒弹」引入
+    implementation("io.hyphenate:hyphenate-chat:4.9.0.1")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.14.1")

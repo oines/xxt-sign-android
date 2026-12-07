@@ -17,12 +17,35 @@
             android:layout_height="wrap_content"
             android:orientation="vertical"
             android:padding="14dp">
-            <TextView
+            <!-- 标题行：右边是「接收通知」开关（环信 IM 推送） -->
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="签到与签退"
-                android:textSize="20sp"
-                android:textStyle="bold" />
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="签到与签退"
+                    android:textSize="20sp"
+                    android:textStyle="bold" />
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/swImPush"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="接收通知"
+                    android:textColor="@color/muted"
+                    android:textSize="13sp" />
+            </LinearLayout>
+            <TextView
+                android:id="@+id/tvImPushState"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="推送通道：未开启（用刷课账号收通知）"
+                android:textColor="@color/muted"
+                android:textSize="12sp" />
             <TextView
                 android:id="@+id/tvAccounts"
                 android:layout_width="match_parent"
@@ -44,7 +67,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
-                android:text="位置签到：使用签到时的 GPS 位置"
+                android:text="位置签到：未设置"
                 android:textColor="@color/muted"
                 android:textSize="13sp" />
             <LinearLayout
@@ -92,6 +115,75 @@
             </LinearLayout>
 
 
+        </LinearLayout>
+    </com.google.android.material.card.MaterialCardView>
+
+    <!-- 环信推送触发的活动卡片：收到推送才出现，显示课程 / 类型 / 来源账号 -->
+    <com.google.android.material.card.MaterialCardView
+        android:id="@+id/cardPush"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:visibility="gone"
+        app:cardCornerRadius="16dp"
+        app:cardElevation="1dp"
+        app:strokeColor="?attr/colorPrimary"
+        app:strokeWidth="1dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="14dp">
+
+            <TextView
+                android:id="@+id/tvPushTitle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="新签到 · 课程"
+                android:textColor="?attr/colorPrimary"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvPushMeta"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="位置签到 · 来自 张三 · 20:31"
+                android:textColor="@color/muted"
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/tvPushTargets"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="将对 3 个已选账号执行"
+                android:textColor="@color/muted"
+                android:textSize="13sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="horizontal">
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnPushSign"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:minHeight="44dp"
+                    android:text="立即签到" />
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnPushIgnore"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:minHeight="44dp"
+                    android:text="忽略" />
+            </LinearLayout>
         </LinearLayout>
     </com.google.android.material.card.MaterialCardView>
 

@@ -11,6 +11,8 @@ import android.os.Looper
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 
@@ -117,6 +119,17 @@ object LocationHelper {
 
     fun enabledProviders(lm: LocationManager): List<String> =
         PROVIDERS.filter { runCatching { lm.isProviderEnabled(it) }.getOrDefault(false) }
+
+    /** 系统「位置信息」总开关是否打开；判不出来时返回 null（不要拿它当门禁） */
+    fun isLocationEnabled(ctx: Context): Boolean? {
+        val lm = manager(ctx) ?: return null
+        return runCatching {
+            androidx.core.location.LocationManagerCompat.isLocationEnabled(lm)
+        }.getOrNull()
+    }
+
+    /** 统一用 6 位小数、固定 `.` 小数点，不受系统 Locale 影响 */
+    fun formatCoord(value: Double): String = String.format(Locale.US, "%.6f", value)
 
     /**
      * 诊断：把「为什么拿不到 provider」一次说清。
@@ -494,8 +507,116 @@ object LocationHelper {
     }
 
     /**
-     * 反推「这个坐标看起来是不是 GCJ-02」，**仅用于日志提示，不参与任何换算决策**。
+     * 签到时用的一份「已经换算到 GCJ-02」的定位结果。
      *
+     * 经纬度、精度、来源、坐标系处理方式都留着，日志和界面都要用。
+     */
+    data class GcjFix(
+        val lat: Double,
+        val lon: Double,
+        val accuracy: Int,
+        val provider: String,
+        val ageText: String,
+        val note: String
+    ) {
+        val latText: String get() = formatCoord(lat)
+        val lonText: String get() = formatCoord(lon)
+        val coarse: Boolean get() = accuracy > COARSE_ACCURACY_M
+    }
+
+    /**
+     * 取一次「当前位置」并换算到 GCJ-02（位置签到专用）。
+     *
+     * 位置签到要的是「人此刻在哪」，所以**不秒回缓存、不拿很旧的坐标**：
+     * `acceptCachedImmediately = false`、`useCache = false`，等实时值直到 [timeoutMs]。
+     *
+     * 坐标系解释规则与 [Settings.coordSource] 一致：
+     *  - 选「原样」/ GCJ-02：[detectLooksGcj] 判不出来时按 provider 猜 ——
+     *    gps 给的是 WGS-84（转一次），fused/network/模拟定位默认已经是 GCJ-02（不转）
+     *  - 选 WGS-84 / BD-09：按声明换算
+     */
+    suspend fun currentGcj(ctx: Context, timeoutMs: Long = 15_000L): GcjFix? {
+        val fix = current(
+            ctx,
+            timeoutMs = timeoutMs,
+            acceptCachedImmediately = false,
+            useCache = false
+        ) ?: return null
+
+        val loc = fix.location
+        val lat = loc.latitude
+        val lon = loc.longitude
+        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
+            LogStore.add("[定位] 取到的坐标非法：$lat,$lon", false)
+            return null
+        }
+
+        val declared = Settings.coordSource
+        val treatAsGcj = when (declared) {
+            Settings.COORD_GCJ02 -> true
+            Settings.COORD_WGS84, Settings.COORD_BD09 -> false
+            else -> fix.looksGcj || fix.provider != LocationManager.GPS_PROVIDER
+        }
+        val note = when {
+            declared == Settings.COORD_BD09 -> "系统值按 BD-09 声明换算"
+            declared == Settings.COORD_WGS84 -> "系统值按 WGS-84 声明换算"
+            treatAsGcj -> "系统值视为 GCJ-02（${fix.provider}）"
+            else -> "系统值视为 WGS-84（gps）"
+        }
+        val out = when {
+            declared == Settings.COORD_BD09 -> GeoCoord.bd09ToGcj(lat, lon)
+            declared == Settings.COORD_WGS84 -> GeoCoord.wgsToGcj(lat, lon)
+            treatAsGcj -> GeoCoord.LatLng(lat, lon)
+            else -> GeoCoord.wgsToGcj(lat, lon)
+        }
+        LogStore.add(
+            "[定位] 当前位置：${fix.provider} ${describe(loc)} 精度${fix.accuracy}m ${fix.ageText}" +
+                " → GCJ-02 ${formatCoord(out.lat)},${formatCoord(out.lon)}（$note）",
+            true
+        )
+        return GcjFix(
+            lat = out.lat,
+            lon = out.lon,
+            accuracy = fix.accuracy,
+            provider = fix.provider,
+            ageText = fix.ageText,
+            note = note
+        )
+    }
+
+    private val gcjCacheLock = Mutex()
+
+    @Volatile
+    private var gcjCached: Pair<Long, GcjFix>? = null
+
+    /**
+     * 带 90 秒复用的 [currentGcj]（位置签到实际走这个）。
+     *
+     * 一个活动要签多个账号时，`SignPlanner.execute` 是**并发**发起的，
+     * 每个账号都会走到位置这一步。不去重的话会同时开 N 个定位订阅、
+     * 各等十几秒，还可能拿到几个不同的坐标。这里用一把锁做单飞 +
+     * 90 秒内复用同一份结果（人不会在 90 秒里换一栋楼）。
+     */
+    suspend fun currentGcjShared(
+        ctx: Context,
+        maxAgeMs: Long = 90_000L,
+        timeoutMs: Long = 15_000L
+    ): GcjFix? {
+        gcjCached?.let { (at, fix) ->
+            if (System.currentTimeMillis() - at <= maxAgeMs) return fix
+        }
+        return gcjCacheLock.withLock {
+            gcjCached?.let { (at, fix) ->
+                if (System.currentTimeMillis() - at <= maxAgeMs) return@withLock fix
+            }
+            val fix = currentGcj(ctx, timeoutMs) ?: return@withLock null
+            gcjCached = System.currentTimeMillis() to fix
+            fix
+        }
+    }
+
+    /**
+     * 反推「这个坐标看起来是不是 GCJ-02」，**仅用于日志提示，不参与任何换算决策**。
      * 换算已经完全交给用户在设置里选的坐标系（[Settings.coordSource]），默认不转。
      * 这里提供这条日志，是为了让排查时能一眼看出「本机 fused 和 gps 是不是同一套坐标系」。
      *

@@ -60,7 +60,9 @@ object SignPlanner {
                 otherId == CxApi.TYPE_GESTURE || otherId == CxApi.TYPE_CODE -> Requirement.SIGN_CODE
 
                 otherId == CxApi.TYPE_LOCATION -> {
-                    if (Settings.latitude.isBlank() || Settings.longitude.isBlank()) Requirement.LOCATION
+                    // 打开「使用当前位置」时签到时自己取，不算缺坐标
+                    if (Settings.useCurrentLocation) Requirement.NONE
+                    else if (Settings.latitude.isBlank() || Settings.longitude.isBlank()) Requirement.LOCATION
                     else Requirement.NONE
                 }
 

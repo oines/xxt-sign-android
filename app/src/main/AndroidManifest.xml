@@ -38,6 +38,12 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- 环信 IM 长连接保活：只在签到页打开「接收通知」时启动 -->
+        <service
+            android:name=".sign.SignPushService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
 
         <activity
             android:name=".ui.CaptchaActivity"

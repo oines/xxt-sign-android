@@ -35,10 +35,11 @@ object Settings {
 
     // ---------------------------------------------------------- 提交坐标形式
     //
-    // 「输入是什么坐标系」和「发出去要哪种坐标系」是两件事，拆开才能做对照实验：
-    // 同一份坐标，三种发法各试一次，哪个能签上就说明平台要的是哪个。
+    // **当前签到流程已经不读这几个常量**：提交恒为「换算到 GCJ-02 后原样发出」。
+    // 保留它们只是因为 [GeoCoord.applySubmitForm] 和它的单测还在（做坐标对照实验用），
+    // 以后要么把这条链路接回 UI，要么连函数带单测一起删。
 
-    /** 提交 WGS-84（默认）。学习通可能会自己再转成 GCJ-02 去算距离 */
+    /** 提交 WGS-84 */
     const val SUBMIT_WGS = "wgs"
 
     /** 提交 GCJ-02（地图坐标）。用于验证「平台不转换」的假设 */
@@ -53,7 +54,7 @@ object Settings {
         sp = c.getSharedPreferences("xxt_prefs", Context.MODE_PRIVATE)
         // Clear preferences for sign features removed from the UI and request flow.
         sp.edit().remove("address").remove("photo").remove("auto").remove("interval")
-            .remove("lastGoodLat").remove("lastGoodLon").remove("useCurrentLocation").apply()
+            .remove("lastGoodLat").remove("lastGoodLon").apply()
     }
 
     var latitude: String
@@ -131,15 +132,20 @@ object Settings {
         set(v) = sp.edit().putString("signCode", v).apply()
 
     /**
-     * **手动输入**坐标所用的坐标系 —— 语义是「我填进去的这串数字是什么坐标系」。
+     * 你填进去的那串数字（或系统给的定位）**是什么坐标系**。
      *
-     * 用于解释手动填写的坐标是什么坐标系。
+     * ## 现在的口径：统一换算到 GCJ-02，然后原样提交
      *
-     * ## 为什么要用户自己声明
+     * 学习通按「地图坐标」（GCJ-02）比对教师标注点，所以提交前统一换算到 GCJ-02：
      *
-     * 虚拟定位 App 自己带坐标系选择（WGS-84 / GCJ-02 / BD-09），注入什么完全取决于
-     * 用户在那里选哪个，App 无法推断。猜错就是多转一次：偏移转一次 **531 米**、
-     * 两次 **1063 米** —— 真机事故「实际差 100 米，学习通却提示超出 1015 米」正是这么来的。
+     * - [COORD_NONE] / [COORD_GCJ02]：认为已经是 GCJ-02，一个数字都不动
+     * - [COORD_WGS84]：WGS→GCJ（真 GPS / 模拟定位注入 WGS 时选这个）
+     * - [COORD_BD09]：BD→GCJ
+     *
+     * 换算只做一次。已经选对坐标系时，发出去的值和你填的**完全一致**。
+     * 猜错就是偏移 531 米 —— 真机事故「实际差 100 米，学习通却提示超出 1015 米」正是这么来的。
+     *
+     * 「使用当前位置」也走同一条规则：见 [useCurrentLocation]。
      */
     var coordSource: String
         get() = sp.getString("coordSource", COORD_NONE) ?: COORD_NONE
@@ -147,10 +153,10 @@ object Settings {
 
     /** 坐标系的可读名字，给设置页和日志用 */
     fun coordSourceLabel(v: String = coordSource): String = when (v) {
-        COORD_WGS84 -> "WGS-84（GPS 原始，原样提交）"
-        COORD_GCJ02 -> "GCJ-02（地图/高德，自动转 WGS 提交）"
-        COORD_BD09 -> "BD-09（百度，自动转 WGS 提交）"
-        else -> "原样提交（不转换）"
+        COORD_WGS84 -> "WGS-84（GPS 原始，提交前转 GCJ-02）"
+        COORD_GCJ02 -> "GCJ-02（地图/高德，直接使用）"
+        COORD_BD09 -> "BD-09（百度，提交前转 GCJ-02）"
+        else -> "原样（认为已是 GCJ-02）"
     }
 
     /** Compact label for the location dialog; the picker title contains the full explanation. */
@@ -162,36 +168,34 @@ object Settings {
     }
 
     /**
-     * **提交给平台的坐标形式** —— 与 [coordSource] 解耦。
+     * 位置签到：签到时**实时获取当前位置**，不再用下面手填的经纬度。
      *
-     * [coordSource] 回答「我填进去的数字是什么坐标系」；
-     * 这个回答「最终发出去的要哪种坐标系」。
+     * 取到的值同样按 [coordSource] 换算到 GCJ-02 后原样提交：
+     * - 选 [COORD_NONE]（原样）时：gps provider 给的是 WGS-84 → 自动转；其它 provider
+     *   （国产 ROM 的 fused/network、模拟定位）默认当 GCJ-02 用，不转
+     * - 明确选了 WGS-84 / BD-09 时：按选择换算
      *
-     * 默认 [SUBMIT_WGS]：平台拿到 WGS 后自己转 GCJ 再算距离。
-     * 如果实测发现平台并不转换，就切到 [SUBMIT_GCJ]。
+     * 取不到实时定位时会回退到手填坐标（[latitude] / [longitude]），并在日志里写明。
      */
-    var submitForm: String
-        get() = sp.getString("submitForm", SUBMIT_WGS) ?: SUBMIT_WGS
-        set(v) = sp.edit().putString("submitForm", v).apply()
+    var useCurrentLocation: Boolean
+        get() = sp.getBoolean("useCurrentLocation", false)
+        set(v) = sp.edit().putBoolean("useCurrentLocation", v).apply()
 
-    fun submitFormLabel(v: String = submitForm): String = when (v) {
-        SUBMIT_GCJ -> "GCJ-02（地图坐标）"
-        SUBMIT_RAW -> "原样（完全不处理）"
-        else -> "WGS-84（GPS 原始）"
-    }
-
-    /** Compact label for the location dialog. */
-    fun submitFormShortLabel(v: String = submitForm): String = when (v) {
-        SUBMIT_GCJ -> "GCJ-02"
-        SUBMIT_RAW -> "原样"
-        else -> "WGS-84"
-    }
+    /**
+     * 位置签到：是否用刷课账号的环信长连接接收「秒弹」推送。
+     *
+     * 账号取自 [studyAccountId]（刷课页选的那个），因为环信一条长连接只能登一个 IM 账号，
+     * 而一个 IM 账号只能收到它自己所在课堂的推送。
+     */
+    var imPushEnabled: Boolean
+        get() = sp.getBoolean("imPushEnabled", false)
+        set(v) = sp.edit().putBoolean("imPushEnabled", v).apply()
 
     /**
      * 一次性清理历史配置。
      *
      * 旧版本只有「坐标纠偏 开/关」这一个布尔开关，且默认开 —— 正是它造成了双重偏移。
-     * 现在改成显式坐标系且默认不转换，所以升级时直接把 `coordSource` 复位成
+     * 现在统一「换算到 GCJ-02 后原样提交」，所以升级时把 `coordSource` 复位成
      * [COORD_NONE]，把老用户的 `coordShift` 遗留值彻底丢掉。
      */
     fun migrateCoordShiftOnce() {

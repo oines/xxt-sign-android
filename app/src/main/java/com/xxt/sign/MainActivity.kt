@@ -1,9 +1,14 @@
 package com.xxt.sign
 
+import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import androidx.appcompat.app.AppCompatActivity
 import androidx.fragment.app.Fragment
+import com.xxt.sign.core.AccountStore
+import com.xxt.sign.core.Settings
 import com.xxt.sign.databinding.ActivityMainBinding
+import com.xxt.sign.sign.SignPushService
 import com.xxt.sign.ui.AccountsFragment
 import com.xxt.sign.ui.HomeworkFragment
 import com.xxt.sign.ui.LogFragment
@@ -45,6 +50,40 @@ class MainActivity : AppCompatActivity() {
         // 先放第一个页面，再设置选中项；showTab 用 tag 查找保证幂等
         showTab(R.id.nav_accounts)
         binding.bottomNav.selectedItemId = R.id.nav_accounts
+
+        // 上次开着「接收通知」的话，冷启动时把推送通道拉起来
+        if (Settings.imPushEnabled && !SignPushService.running &&
+            AccountStore.accounts.value.isNotEmpty()
+        ) {
+            SignPushService.start(this)
+        }
+        handlePushIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handlePushIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isForeground = true
+    }
+
+    override fun onPause() {
+        isForeground = false
+        super.onPause()
+    }
+
+    /** 点通知进来：切到「签到」Tab，让那一页的卡片自己刷新 */
+    private fun handlePushIntent(intent: Intent?) {
+        val aid = intent?.getStringExtra(EXTRA_PUSH_AID).orEmpty()
+        if (aid.isBlank()) return
+        intent?.removeExtra(EXTRA_PUSH_AID)
+        binding.bottomNav.selectedItemId = R.id.nav_sign
+        val signFrag = supportFragmentManager.findFragmentByTag(TAG_SIGN) as? SignFragment
+        signFrag?.onPushIntentArrived()
     }
 
     /** 刷新工具栏切换按钮：只在「做题」页显示，标题表示点了会切到哪 */
@@ -100,6 +139,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        const val EXTRA_PUSH_AID = "extra_push_aid"
+
+        /** App 是否在前台：推送服务用它决定「弹卡片」还是「发通知」 */
+        @Volatile
+        var isForeground: Boolean = false
+            private set
+
+        fun pushIntent(ctx: Context, aid: String): Intent =
+            Intent(ctx, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                .putExtra(EXTRA_PUSH_AID, aid)
+
         private const val TAG_ACCOUNTS = "tab_accounts"
         private const val TAG_SIGN = "tab_sign"
         private const val TAG_STUDY = "tab_study"

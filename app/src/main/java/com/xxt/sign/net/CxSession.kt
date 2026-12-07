@@ -92,6 +92,22 @@ class CxSession(val account: Account) {
         }
     }
 
+    /**
+     * 拉取环信 IM 登录凭据（`userLogin4Uname.do` → `msg.accountInfo.imAccount`）。
+     *
+     * 旧接口 `im.chaoxing.com/webim/me` 已下线，直连环信必须从这里取加密口令再 DES 解密。
+     * 返回的明文口令只在内存里交给 SDK 登录，不落盘、不写日志。
+     */
+    suspend fun fetchImCredentials(): com.xxt.sign.sign.ImCredentials? = withContext(Dispatchers.IO) {
+        runCatching {
+            val r = client.get(URL_USER_LOGIN_UNAME)
+            com.xxt.sign.sign.ImSignParser.parseUserLoginCredentials(
+                r.body,
+                uid.ifBlank { jar.value("_uid") }
+            )
+        }.getOrNull()
+    }
+
     /** 登录页 / 登录表单的特征 */
     private fun looksLoggedOut(body: String): Boolean =
         body.contains("请输入手机号") ||
@@ -340,6 +356,9 @@ class CxSession(val account: Account) {
             "https://passport2.chaoxing.com/mlogin?fid=&newversion=true&refer=http%3A%2F%2Fi.chaoxing.com"
         private const val URL_SELF_HOME = "https://i.chaoxing.com/base"
         private const val URL_ACCOUNT_MANAGE = "https://passport2.chaoxing.com/mooc/accountManage"
+
+        /** 环信 IM 凭据接口（im.chaoxing.com 下线后改走这里） */
+        private const val URL_USER_LOGIN_UNAME = "https://sso.chaoxing.com/apis/login/userLogin4Uname.do"
 
         /** 会话探测页：业务页，未登录会被踢到 passport */
         private const val PROBE_URL = "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/interaction"

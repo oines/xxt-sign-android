@@ -114,20 +114,31 @@ object GeoCoord {
     }
 
     /**
-     * 兼容旧调用名。语义已经变成「换算到平台坐标系（WGS-84）」。
+     * 把「你填的那串数字 / 系统给的定位」按其坐标系换算到 **GCJ-02**。
+     *
+     * 现在的提交口径是：**先统一换算到 GCJ-02，再原样发出**。
+     * 学习通按地图坐标比对教师标注点，所以只要坐标系选对，
+     * 发出去的值就是地图上那个点，既不会被再转一次，也不会偏 531 米。
+     *
+     * - [Settings.COORD_NONE] / [Settings.COORD_GCJ02]：认为已经是 GCJ-02（一个数字都不动）
+     * - [Settings.COORD_WGS84]：WGS→GCJ
+     * - [Settings.COORD_BD09]：BD→GCJ
      */
-    fun toGcj(lat: Double, lon: Double, source: String): LatLng = toPlatform(lat, lon, source)
+    fun toGcjTarget(lat: Double, lon: Double, source: String): LatLng = when (source) {
+        Settings.COORD_WGS84 -> wgsToGcj(lat, lon)
+        Settings.COORD_BD09 -> bd09ToGcj(lat, lon)
+        else -> LatLng(lat, lon)
+    }
 
     /**
-     * 出站换算：把「已归一化成 WGS-84 的坐标」按 [Settings.submitForm] 变成**最终要发出去的值**。
+     * 【历史】出站换算：把「已归一化成 WGS-84 的坐标」按提交形式变成最终值。
+     *
+     * 签到流程已经不再调用它（现在恒为「换算到 GCJ-02 后原样提交」），
+     * 保留函数是为了 [SubmitFormTest] 那条对照实验的记录还在。
      *
      * @param wgs      归一化后的 WGS-84 坐标
      * @param original 用户/系统给的原始值（[Settings.SUBMIT_RAW] 时原样发这个）
-     * @param form     [Settings.submitForm]
-     *
-     * 默认 [Settings.SUBMIT_WGS] 直接发 WGS —— 实测学习通会自己转 GCJ 再算距离。
-     * 留出 [Settings.SUBMIT_GCJ] / [Settings.SUBMIT_RAW] 是为了做对照实验：
-     * 同一份坐标三种发法各签一次，哪个能成就是最终答案。
+     * @param form     提交形式
      */
     fun applySubmitForm(wgs: LatLng, original: LatLng, form: String): LatLng = when (form) {
         Settings.SUBMIT_GCJ -> wgsToGcj(wgs.lat, wgs.lon)
