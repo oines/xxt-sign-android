@@ -15,7 +15,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:lineSpacingExtra="2dp"
-        android:text="位置签到使用手动坐标；可收藏常用地点，之后快速切换。"
+        android:text="位置签到固定原样提交（不做坐标转换）；可获取当前坐标填入，也可收藏常用地点快速切换。"
         android:textSize="13sp" />
 
     <LinearLayout
@@ -82,12 +82,34 @@
 
 
     <com.google.android.material.button.MaterialButton
+        android:id="@+id/btnGetCurrentLocation"
+        style="@style/Widget.Material3.Button.TonalButton"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:minHeight="48dp"
+        android:text="获取当前坐标并填入" />
+
+    <!-- 获取当前坐标的进度与结果提示 -->
+    <TextView
+        android:id="@+id/tvLocStatus"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:lineSpacingExtra="2dp"
+        android:textColor="@color/muted"
+        android:textSize="12sp"
+        android:visibility="gone"
+        tools:text="已原样填入（实时 · fused · 精度 18 米 · 刚刚）"
+        tools:visibility="visible" />
+
+    <com.google.android.material.button.MaterialButton
         android:id="@+id/btnTestLocation"
         style="@style/Widget.Material3.Button.TextButton"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="end"
-        android:layout_marginTop="8dp"
+        android:layout_marginTop="4dp"
         android:text="测试定位" />
 
     <!-- 定位自检结果：每次测试都把各 provider 的状态、权限、原始坐标列出来 -->
@@ -101,41 +123,6 @@
         android:textSize="12sp"
         android:visibility="gone"
         tools:text="诊断：FINE=true COARSE=true | 系统定位开关=true\n…"
-        tools:visibility="visible" />
-
-    <!-- 手动坐标的坐标系类型：「我填的这串数字是什么坐标系」 -->
-    <com.google.android.material.button.MaterialButton
-        android:id="@+id/btnCoordSource"
-        style="@style/Widget.Material3.Button.OutlinedButton"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:minHeight="48dp"
-        android:text="输入坐标系：GCJ-02"
-        android:textSize="14sp" />
-
-    <!-- 最终发给平台的坐标形式。默认 WGS-84；改成 GCJ-02 可做对照实验 -->
-    <com.google.android.material.button.MaterialButton
-        android:id="@+id/btnSubmitForm"
-        style="@style/Widget.Material3.Button.OutlinedButton"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:minHeight="48dp"
-        android:text="提交坐标：WGS-84"
-        android:textSize="14sp" />
-
-    <!-- 坐标系对照：输入坐标后实时显示各选项下「实际会提交什么」，
-         让用户拿地图一对就能确定该选哪个。默认隐藏，有坐标才显示。 -->
-    <TextView
-        android:id="@+id/tvCoordHint"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:lineSpacingExtra="2dp"
-        android:textSize="12sp"
-        android:visibility="gone"
-        tools:text="原始 31.889088, 118.902002\n· 不转换/GCJ-02 → 31.889088, 118.902002\n· WGS-84 → 31.886906, 118.907009（偏 531 米）"
         tools:visibility="visible" />
     </LinearLayout>
 </ScrollView>

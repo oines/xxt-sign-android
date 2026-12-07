@@ -1,6 +1,7 @@
 package com.xxt.sign.ui
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -11,9 +12,12 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.Fragment
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.journeyapps.barcodescanner.ScanContract
@@ -34,15 +38,17 @@ import com.xxt.sign.net.CxSession
 import com.xxt.sign.net.QrImageDecoder
 import com.xxt.sign.net.QrPayload
 import com.xxt.sign.net.QrParser
+import com.xxt.sign.sign.ImPushManager
 import com.xxt.sign.sign.SignEngine
 import com.xxt.sign.sign.SignFlow
 import com.xxt.sign.sign.SignPlanner
+import com.xxt.sign.sign.SignPushService
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.Locale
 
 /**
  * 签到页只通过“检测签到”启动：并发拉取已选账号的活动，按首个活动类型
@@ -55,6 +61,13 @@ class SignFragment : Fragment() {
     private val adapter = StatusAdapter()
     private var running = false
     private var pendingLocationAction: (() -> Unit)? = null
+    private var updatingImSwitch = false
+
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) toast("未授予通知权限，后台秒弹通知可能不显示（前台弹窗不受影响）")
+    }
 
     /** 结果累积，供列表滚动展示 */
     private val results = mutableListOf<StatusItem>()
@@ -153,6 +166,15 @@ class SignFragment : Fragment() {
         b.btnPickAccounts.setOnClickListener { showAccountPicker() }
         b.btnPickCourses.setOnClickListener { showCoursePicker() }
         b.btnLocation.setOnClickListener { showLocationDialog(null) }
+        b.swImPush.setOnCheckedChangeListener { _, isChecked ->
+            if (updatingImSwitch) return@setOnCheckedChangeListener
+            onToggleImPush(isChecked)
+        }
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                ImPushManager.status.collect { updateImPushUi(it) }
+            }
+        }
         refreshHeader()
     }
 
@@ -210,11 +232,13 @@ class SignFragment : Fragment() {
                 Settings.signAccountIds = if (sel.size == all.size) emptySet() else sel
                 refreshHeader()
                 showStatus(accountSummary())
+                if (Settings.imPushEnabled) SignPushService.start(requireContext())
             }
             .setNeutralButton("全选") { _, _ ->
                 Settings.signAccountIds = emptySet()
                 refreshHeader()
                 showStatus("已选：全部账号")
+                if (Settings.imPushEnabled) SignPushService.start(requireContext())
             }
             .setNegativeButton("取消", null)
             .show()
@@ -266,6 +290,53 @@ class SignFragment : Fragment() {
                 b.progress.visibility = View.GONE
                 showStatus("检测出错：${e.message}")
             }
+        }
+    }
+
+    /** 供环信 IM 秒弹弹窗直接触发统一签到流程 */
+    fun triggerPushedSign(d: SignPlanner.Detected) {
+        if (!isAdded || _b == null) return
+        showStatus("IM 秒弹触发：${d.title}")
+        handlePicked(d)
+    }
+
+    private fun onToggleImPush(enabled: Boolean) {
+        if (enabled) {
+            val accounts = selectedAccounts()
+            if (accounts.isEmpty()) {
+                setImSwitchChecked(false)
+                toast("请先在账号页添加并登录学习通账号")
+                return
+            }
+            Settings.imPushEnabled = true
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                val granted = ContextCompat.checkSelfPermission(
+                    requireContext(), Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!granted) notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            SignPushService.start(requireContext())
+            showStatus("正在启动环信 IM 秒弹监听…")
+        } else {
+            Settings.imPushEnabled = false
+            SignPushService.stop(requireContext())
+            showStatus("已关闭环信 IM 秒弹监听")
+        }
+    }
+
+    private fun setImSwitchChecked(checked: Boolean) {
+        val binding = _b ?: return
+        updatingImSwitch = true
+        binding.swImPush.isChecked = checked
+        updatingImSwitch = false
+    }
+
+    private fun updateImPushUi(st: ImPushManager.Status) {
+        val binding = _b ?: return
+        binding.tvImPush.text = "IM 秒弹：${st.detail}"
+        val shouldCheck = Settings.imPushEnabled && st.state != ImPushManager.State.STOPPED
+        if (binding.swImPush.isChecked != shouldCheck) {
+            setImSwitchChecked(shouldCheck)
         }
     }
 
@@ -495,75 +566,49 @@ class SignFragment : Fragment() {
 
     // ---------------------------------------------------------- 设置
 
-    private fun showCoordSourcePicker(onPicked: (() -> Unit)? = null) {
-        val options = listOf(
-            Settings.COORD_NONE to "原样 · 不转换",
-            Settings.COORD_GCJ02 to "GCJ-02 · 高德/腾讯地图坐标",
-            Settings.COORD_WGS84 to "WGS-84 · GPS 原始坐标",
-            Settings.COORD_BD09 to "BD-09 · 百度地图坐标"
-        )
-        val index = options.indexOfFirst { it.first == Settings.coordSource }.coerceAtLeast(0)
-        MaterialAlertDialogBuilder(requireContext())
-            .setTitle("输入坐标的坐标系")
-            .setSingleChoiceItems(options.map { it.second }.toTypedArray(), index) { dialog, which ->
-                Settings.coordSource = options[which].first
-                dialog.dismiss()
-                refreshHeader()
-                onPicked?.invoke()
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
-    private fun showSubmitFormPicker(onPicked: (() -> Unit)? = null) {
-        val options = listOf(
-            Settings.SUBMIT_WGS to "WGS-84 · 推荐",
-            Settings.SUBMIT_GCJ to "GCJ-02 · 地图坐标",
-            Settings.SUBMIT_RAW to "原样 · 排查用"
-        )
-        val index = options.indexOfFirst { it.first == Settings.submitForm }.coerceAtLeast(0)
-        MaterialAlertDialogBuilder(requireContext())
-            .setTitle("提交给学习通的坐标形式")
-            .setSingleChoiceItems(options.map { it.second }.toTypedArray(), index) { dialog, which ->
-                Settings.submitForm = options[which].first
-                dialog.dismiss()
-                onPicked?.invoke()
-            }
-            .setNegativeButton("取消", null)
-            .show()
-    }
-
     private fun showLocationDialog(then: (() -> Unit)?) {
         val form = DialogLocationBinding.inflate(layoutInflater)
         form.etLat.setText(Settings.latitude)
         form.etLon.setText(Settings.longitude)
-        fun render() {
-            form.btnCoordSource.text = "输入坐标系：${Settings.coordSourceShortLabel()}"
-            form.btnSubmitForm.text = "提交坐标：${Settings.submitFormShortLabel()}"
-        }
-        form.btnPickFavorite.setOnClickListener { showFavoriteLocations(form) }
-        form.btnSaveFavorite.setOnClickListener { saveFavoriteLocation(form) }
-        form.btnCoordSource.setOnClickListener { showCoordSourcePicker { render() } }
-        form.btnSubmitForm.setOnClickListener { showSubmitFormPicker { render() } }
-        form.btnTestLocation.setOnClickListener {
-            runWithLocationPermission {
-                form.tvLocTest.visibility = View.VISIBLE
-                form.tvLocTest.text = "正在检查定位服务…"
-                viewLifecycleOwner.lifecycleScope.launch {
-                    form.tvLocTest.text = withContext(Dispatchers.IO) {
-                        runCatching { LocationHelper.selfTest(requireContext()) }
-                            .getOrElse { "定位检查失败：${it.message ?: it.javaClass.simpleName}" }
-                    }
-                }
-            }
-        }
-        render()
+        var fetchJob: Job? = null
+        var testJob: Job? = null
         val dialog = MaterialAlertDialogBuilder(requireContext())
             .setTitle("位置签到")
             .setView(form.root)
             .setPositiveButton("保存", null)
             .setNegativeButton("取消", null)
             .create()
+        form.btnPickFavorite.setOnClickListener { showFavoriteLocations(form) }
+        form.btnSaveFavorite.setOnClickListener { saveFavoriteLocation(form) }
+        form.btnGetCurrentLocation.setOnClickListener {
+            runWithLocationPermission {
+                if (!isAdded || !dialog.isShowing) return@runWithLocationPermission
+                fetchJob?.cancel()
+                fetchJob = fetchAndFillCurrentLocation(form, dialog)
+            }
+        }
+        form.btnTestLocation.setOnClickListener {
+            runWithLocationPermission {
+                if (!isAdded || !dialog.isShowing) return@runWithLocationPermission
+                form.tvLocTest.visibility = View.VISIBLE
+                form.tvLocTest.text = "正在检查定位服务…"
+                testJob?.cancel()
+                testJob = viewLifecycleOwner.lifecycleScope.launch {
+                    val report = withContext(Dispatchers.IO) {
+                        runCatching { LocationHelper.selfTest(requireContext().applicationContext) }
+                            .getOrElse { "定位检查失败：${it.message ?: it.javaClass.simpleName}" }
+                    }
+                    if (isAdded && dialog.isShowing) {
+                        form.tvLocTest.text = report
+                    }
+                }
+            }
+        }
+        dialog.setOnDismissListener {
+            fetchJob?.cancel()
+            testJob?.cancel()
+            pendingLocationAction = null
+        }
         dialog.setOnShowListener {
             dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
                 val latText = form.etLat.text?.toString()?.trim().orEmpty()
@@ -579,11 +624,138 @@ class SignFragment : Fragment() {
                 Settings.longitude = lonText
                 dialog.dismiss()
                 refreshHeader()
-                showStatus("手动坐标已保存")
+                showStatus("位置坐标已保存（原样提交）")
                 then?.invoke()
             }
         }
         dialog.show()
+    }
+
+    private fun fetchAndFillCurrentLocation(form: DialogLocationBinding, dialog: AlertDialog): Job =
+        viewLifecycleOwner.lifecycleScope.launch {
+            val ctx = context?.applicationContext ?: return@launch
+            val lm = LocationHelper.manager(ctx)
+            if (lm == null) {
+                form.tvLocStatus.visibility = View.VISIBLE
+                form.tvLocStatus.text = "设备不支持定位服务"
+                toast("设备不支持定位服务")
+                return@launch
+            }
+            if (LocationHelper.isLocationEnabled(ctx) == false) {
+                form.tvLocStatus.visibility = View.VISIBLE
+                form.tvLocStatus.text = "系统定位服务未开启，请先打开「位置信息」开关"
+                MaterialAlertDialogBuilder(requireContext())
+                    .setTitle("定位服务未开启")
+                    .setMessage("请先在系统设置里打开「位置信息」，或直接手动填写经纬度。")
+                    .setPositiveButton("去设置") { _, _ ->
+                        runCatching {
+                            startActivity(Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                        }
+                    }
+                    .setNegativeButton("手动填写", null)
+                    .show()
+                return@launch
+            }
+
+            form.btnGetCurrentLocation.isEnabled = false
+            form.btnGetCurrentLocation.text = "正在获取当前坐标…"
+            form.tvLocStatus.visibility = View.VISIBLE
+            form.tvLocStatus.text = "正在定位，请稍候（最多 12 秒）…"
+
+            try {
+                val fix = withContext(Dispatchers.IO) {
+                    runCatching {
+                        LocationHelper.current(
+                            ctx,
+                            timeoutMs = 12_000L,
+                            acceptCachedImmediately = false,
+                            useCache = false
+                        )
+                    }.getOrNull()
+                }
+                if (!isAdded || !dialog.isShowing) return@launch
+                if (fix != null) {
+                    applyLocationFix(form, fix)
+                    return@launch
+                }
+
+                val cached = withContext(Dispatchers.IO) {
+                    runCatching { LocationHelper.bestCached(lm) }.getOrNull()
+                }
+                if (!isAdded || !dialog.isShowing) return@launch
+                if (cached != null) {
+                    val cachedLat = LocationHelper.formatCoord(cached.location.latitude)
+                    val cachedLon = LocationHelper.formatCoord(cached.location.longitude)
+                    form.tvLocStatus.text =
+                        "未获取到实时定位；最近缓存（${cached.ageText} · ${cached.provider} · 精度 ${cached.accuracy} 米）：$cachedLat, $cachedLon"
+                    MaterialAlertDialogBuilder(requireContext())
+                        .setTitle("未获取到实时定位")
+                        .setMessage(
+                            "实时定位超时，但系统保留了一份 ${cached.ageText} 的缓存定位：\n" +
+                                "$cachedLat, $cachedLon（${cached.provider} · 精度 ${cached.accuracy} 米）\n\n" +
+                                "是否将该缓存坐标填入输入框？"
+                        )
+                        .setPositiveButton("填入缓存坐标") { _, _ ->
+                            if (isAdded && dialog.isShowing) applyLocationFix(form, cached)
+                        }
+                        .setNeutralButton("重试") { _, _ ->
+                            if (isAdded && dialog.isShowing) form.btnGetCurrentLocation.performClick()
+                        }
+                        .setNegativeButton("手动填写", null)
+                        .show()
+                } else {
+                    form.tvLocStatus.text = "未获取到当前坐标；请到窗边重试、确认定位已开启，或点「测试定位」排查"
+                    MaterialAlertDialogBuilder(requireContext())
+                        .setTitle("获取当前坐标失败")
+                        .setMessage(
+                            "没有获取到可用定位。\n\n" +
+                                "· 请确认系统「位置信息」已打开\n" +
+                                "· 室内信号较弱时可到窗边或室外重试\n" +
+                                "· 也可点击「测试定位」查看各定位源状态，或直接手动填写"
+                        )
+                        .setPositiveButton("重试") { _, _ ->
+                            if (isAdded && dialog.isShowing) form.btnGetCurrentLocation.performClick()
+                        }
+                        .setNegativeButton("手动填写", null)
+                        .show()
+                }
+            } finally {
+                if (isAdded && dialog.isShowing) {
+                    form.btnGetCurrentLocation.isEnabled = true
+                    form.btnGetCurrentLocation.text = "获取当前坐标并填入"
+                }
+            }
+        }
+
+    private fun applyLocationFix(form: DialogLocationBinding, fix: LocationHelper.Fix) {
+        val rawLat = fix.location.latitude
+        val rawLon = fix.location.longitude
+        if (!rawLat.isFinite() || !rawLon.isFinite() || rawLat !in -90.0..90.0 || rawLon !in -180.0..180.0) {
+            form.tvLocStatus.visibility = View.VISIBLE
+            form.tvLocStatus.text = "获取到的坐标无效，请重试或手动填写"
+            toast("获取到的坐标无效")
+            return
+        }
+        val latText = LocationHelper.formatCoord(rawLat)
+        val lonText = LocationHelper.formatCoord(rawLon)
+        form.etLat.setText(latText)
+        form.etLon.setText(lonText)
+        form.tilLat.error = null
+        form.tilLon.error = null
+        val src = if (fix.fromCache) "缓存" else "实时"
+        val warn = when {
+            fix.coarse -> "\n⚠ 精度较粗（约 ${fix.accuracy} 米），可能超出签到范围"
+            fix.stale -> "\n⚠ 这是 ${fix.ageText} 的定位，请确认是否准确"
+            else -> ""
+        }
+        form.tvLocStatus.visibility = View.VISIBLE
+        form.tvLocStatus.text =
+            "已原样填入（$src · ${fix.provider} · 精度 ${fix.accuracy} 米 · ${fix.ageText}）$warn"
+        LogStore.add(
+            "[定位] 获取当前坐标并填入：$latText,$lonText（$src · ${fix.provider} · 精度 ${fix.accuracy}m · 固定原样提交）",
+            true
+        )
+        toast("已填入当前坐标")
     }
 
     private fun saveFavoriteLocation(form: DialogLocationBinding) {
@@ -615,9 +787,7 @@ class SignFragment : Fragment() {
                     toast("已存在同名收藏，请换一个名称")
                     return@setPositiveButton
                 }
-                Settings.favoriteLocations = favorites + Settings.FavoriteLocation(
-                    name, latitude, longitude, Settings.coordSource
-                )
+                Settings.favoriteLocations = favorites + Settings.FavoriteLocation(name, latitude, longitude)
                 toast("已收藏“$name”")
             }
             .setNegativeButton("取消", null)
@@ -633,9 +803,7 @@ class SignFragment : Fragment() {
         val list = android.widget.ListView(requireContext())
         val adapter = android.widget.ArrayAdapter(
             requireContext(), android.R.layout.simple_list_item_1, android.R.id.text1,
-            favorites.map {
-                "${it.name} · ${it.latitude}, ${it.longitude} · ${Settings.coordSourceShortLabel(it.coordSource)}"
-            }
+            favorites.map { "${it.name} · ${it.latitude}, ${it.longitude}" }
         )
         val dialog = MaterialAlertDialogBuilder(requireContext())
             .setTitle("选择收藏位置（长按可删除）")
@@ -647,10 +815,8 @@ class SignFragment : Fragment() {
             val favorite = favorites.getOrNull(position) ?: return@setOnItemClickListener
             form.etLat.setText(favorite.latitude)
             form.etLon.setText(favorite.longitude)
-            Settings.coordSource = favorite.coordSource
             form.tilLat.error = null
             form.tilLon.error = null
-            form.btnCoordSource.text = "输入坐标系：${Settings.coordSourceShortLabel()}"
             dialog.dismiss()
         }
         list.setOnItemLongClickListener { _, _, position, _ ->
@@ -664,9 +830,7 @@ class SignFragment : Fragment() {
                     if (favorites.isEmpty()) dialog.dismiss()
                     else {
                         adapter.clear()
-                        adapter.addAll(favorites.map {
-                            "${it.name} · ${it.latitude}, ${it.longitude} · ${Settings.coordSourceShortLabel(it.coordSource)}"
-                        })
+                        adapter.addAll(favorites.map { "${it.name} · ${it.latitude}, ${it.longitude}" })
                     }
                 }
                 .setNegativeButton("取消", null)
@@ -765,7 +929,7 @@ class SignFragment : Fragment() {
     }
 
     private fun locSummary(): String = if (Settings.latitude.isNotBlank() && Settings.longitude.isNotBlank()) {
-        "${Settings.latitude}, ${Settings.longitude} · ${Settings.coordSourceShortLabel()}"
+        "${Settings.latitude}, ${Settings.longitude} · 原样提交"
     } else {
         "未设置"
     }
@@ -783,6 +947,7 @@ class SignFragment : Fragment() {
         }
         b.tvCourses.text = "课堂范围：${courseSummary()}"
         b.tvLocation.text = "位置签到：${locSummary()}"
+        updateImPushUi(ImPushManager.status.value)
         b.btnPickAccounts.text = if (Settings.signAccountIds.isEmpty()) "选择账号" else "账号 ${picked.size}"
         b.btnPickCourses.text = if (Settings.courseFilter.isEmpty()) "全部课堂" else "课堂 ${Settings.courseFilter.size}"
     }

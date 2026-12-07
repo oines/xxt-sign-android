@@ -539,69 +539,35 @@ class CxApi(private val s: CxSession) {
      *
      * 实测结论（54 个真实活动）：教师端的 `locationLatitude` / `locationLongitude`
      * **全部为空**，只有 `locationText` 地址文本。距离由服务端算，客户端只负责报出自己的坐标。
-     * 位置签到只读取用户预置坐标；没有有效坐标时返回 null，让上层明确报错。
+     * 位置签到优先使用教师坐标，否则将用户配置坐标**固定原样提交**（不做任何坐标系换算）；
+     * 没有有效坐标时返回 null，让上层明确报错。
      */
     suspend fun locationOf(detail: JSONObject, aid: String): SignLocation? {
         val info = runCatching { pptActiveInfo(aid) }.getOrNull()
         val address = info?.strAny("locationText").orEmpty()
             .ifBlank { detail.strAny("locationText") }
 
-        fun validPair(latText: String, lonText: String): Boolean {
-            val lat = latText.toDoubleOrNull() ?: return false
-            val lon = lonText.toDoubleOrNull() ?: return false
-            if (!lat.isFinite() || !lon.isFinite()) return false
-            if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return false
-            return !(lat == -1.0 && lon == -1.0)
-        }
-
         val lat = info?.strAny("locationLatitude", "latitude").orEmpty()
             .ifBlank { detail.strAny("locationLatitude", "latitude") }
         val lon = info?.strAny("locationLongitude", "longitude").orEmpty()
             .ifBlank { detail.strAny("locationLongitude", "longitude") }
-        if (validPair(lat, lon)) {
+        val teacherLoc = resolveRawLocation(lat, lon, address)
+        if (teacherLoc != null) {
             // 服务端给了教师标注点：直接用它，距离必然在范围内。
-            LogStore.add("[签到] 位置：采用服务端返回的教师坐标 $lat,$lon", true)
-            return SignLocation(address, lat, lon)
+            LogStore.add("[签到] 位置：采用服务端返回的教师坐标 ${teacherLoc.lat},${teacherLoc.lon}", true)
+            return teacherLoc
         }
 
         val s = com.xxt.sign.core.Settings
-
-        // 只使用用户配置的手动坐标（按 coordSource 解释坐标系）。
-        val uLat = s.latitude
-        val uLon = s.longitude
-        if (validPair(uLat, uLon)) {
-
-            // 两步走，语义清晰：
-            //   ① 归一化：按 coordSource 把输入解释成 WGS-84（toPlatform）
-            //   ② 出站：按 submitForm 决定最终发 WGS 还是 GCJ（applySubmitForm）
-            // 存储里永远保留用户填写的原始值，反复保存不会累加偏移。
-            val src = s.coordSource
-            val form = s.submitForm
-            var plat = uLat
-            var plon = uLon
-            val rawLatD = uLat.toDoubleOrNull()
-            val rawLonD = uLon.toDoubleOrNull()
-            if (rawLatD != null && rawLonD != null) {
-                val original = com.xxt.sign.core.GeoCoord.LatLng(rawLatD, rawLonD)
-                val wgs = com.xxt.sign.core.GeoCoord.toPlatform(rawLatD, rawLonD, src)
-                val out = com.xxt.sign.core.GeoCoord.applySubmitForm(wgs, original, form)
-                if (out.lat != rawLatD || out.lon != rawLonD) {
-                    plat = String.format(java.util.Locale.US, "%.6f", out.lat)
-                    plon = String.format(java.util.Locale.US, "%.6f", out.lon)
-                }
-            }
-
-            // 一定要把「实际发出去的坐标」打出来。学生报「实际差 100 米却提示超出 1000 米」时，
-            // 只有这一行能证明 App 到底提交了什么（是原样、还是被换算过）。
+        val manualLoc = resolveRawLocation(s.latitude, s.longitude, address)
+        if (manualLoc != null) {
+            // 位置签到固定原样提交，不做任何 WGS-84 / GCJ-02 / BD-09 换算。
             LogStore.add(
-                "[签到] 位置：提交 $plat,$plon" +
-                    "（填写值=$uLat,$uLon，坐标系=${s.coordSourceLabel(src)}，" +
-                    "提交形式=${s.submitFormLabel(form)}，" +
-                    "来源=手动填写）" +
+                "[签到] 位置：原样提交 ${manualLoc.lat},${manualLoc.lon}（固定原样提交，不做坐标转换）" +
                     if (address.isNotBlank()) " 地址=$address" else "",
                 true
             )
-            return SignLocation(address, plat, plon)
+            return manualLoc
         }
         return null
     }
@@ -645,6 +611,21 @@ class CxApi(private val s: CxSession) {
             val base = typeName(detail.optInt("otherId", -1), detail.optInt("ifPhoto", 0))
             val isSignOut = detail.optInt("activeType", TYPE_ACTIVITY_SIGN) == TYPE_ACTIVITY_SIGN_OUT
             return if (isSignOut) base.replace("签到", "") + "·签退" else base
+        }
+
+        /**
+         * 校验并构造**原样提交**的定位坐标（不做任何坐标系换算）。
+         * 过滤空值、非数字、越界以及 `-1,-1` 占位坐标。
+         */
+        fun resolveRawLocation(latText: String, lonText: String, address: String = ""): SignLocation? {
+            val cleanLat = latText.trim()
+            val cleanLon = lonText.trim()
+            val lat = cleanLat.toDoubleOrNull() ?: return null
+            val lon = cleanLon.toDoubleOrNull() ?: return null
+            if (!lat.isFinite() || !lon.isFinite()) return null
+            if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
+            if (lat == -1.0 && lon == -1.0) return null
+            return SignLocation(address, cleanLat, cleanLon)
         }
     }
 }

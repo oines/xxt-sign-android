@@ -115,6 +115,15 @@ object LocationHelper {
     fun manager(ctx: Context): LocationManager? =
         ctx.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
 
+    fun isLocationEnabled(ctx: Context): Boolean? {
+        val lm = manager(ctx) ?: return null
+        return runCatching {
+            androidx.core.location.LocationManagerCompat.isLocationEnabled(lm)
+        }.getOrNull()
+    }
+
+    fun formatCoord(value: Double): String = String.format(Locale.US, "%.6f", value)
+
     fun enabledProviders(lm: LocationManager): List<String> =
         PROVIDERS.filter { runCatching { lm.isProviderEnabled(it) }.getOrDefault(false) }
 
@@ -290,21 +299,9 @@ object LocationHelper {
             .firstOrNull()
 
     /**
-     * 取一次定位（和地图 App 一样：上次位置 + 订阅更新）。
+     * 取一次当前位置，供位置签到弹窗「获取当前坐标并填入」使用。
      *
-     * 若已有 30 分钟内的缓存且精度可接受，直接秒回；
-     * 否则订阅 `requestLocationUpdates`，在 `timeoutMs` 窗口内收集、取精度最好的，
-     * 一旦拿到足够准的（≤ [GOOD_ACCURACY_M] 米）就提前返回。
-     *
-     * [useCache] = false 时**不秒回**、也不回退到「很旧的」系统缓存；
-     * 但 2 分钟内刚到过的那份仍会当候选（地图 App 也是这么用的，模拟定位往往就走这条）。
-     */
-    /**
-     * 取一次当前位置，仅供用户主动使用“测试定位”功能查看定位状态。
-     *
-     * 流程：先只订阅 `gps`，够准就立刻返回；室内拿不到再降级订阅其它 provider 兜底
-     * （但会标记 provider 和精度，日志里能看出来）。拿到的坐标恒为 **WGS-84**，
-     * 提交前由 [GeoCoord.gcjToWgs] 的反向逻辑统一转成 GCJ-02。
+     * 并发订阅所有可用 provider，按精度择优；拿到的坐标原样填入、原样提交，不做坐标系换算。
      *
      * [useCache] = false 时**不秒回**、也不回退到「很旧的」系统缓存；
      * 但 2 分钟内刚到过的那份仍会当候选（地图 App 也是这么用的，模拟定位往往就走这条）。
@@ -414,8 +411,9 @@ object LocationHelper {
         }
 
         // 是否已有一份「够用」的上次位置：有的话就不必等满整个 timeout
+        // useCache=false 时只把 FRESH_MS 内的新鲜缓存算作可用兜底，避免旧缓存把实时等待截断成 4 秒后又被过滤掉
         val usableFallback = (fixes + lastKnown).firstOrNull {
-            it.ageMs in 0..CACHE_MAX_AGE_MS && !it.coarse
+            it.ageMs in 0..CACHE_MAX_AGE_MS && !it.coarse && (useCache || it.ageMs < FRESH_MS)
         }
 
         try {
