@@ -541,18 +541,28 @@ class SignFragment : Fragment() {
 
     // ---------------------------------------------------------- 设置
 
-    private fun showCoordSourcePicker(onPicked: (() -> Unit)? = null) {
+    /**
+     * 选坐标系。
+     *
+     * [useSystemSource] = true 改的是「系统定位给的是什么坐标系」（[Settings.systemCoordSource]），
+     * false 改的是「我填的这串数字是什么坐标系」（[Settings.coordSource]）。
+     * 两者必须分开：很多人手填地图上抄的 GCJ-02，而系统定位给的是 WGS-84。
+     */
+    private fun showCoordSourcePicker(useSystemSource: Boolean, onPicked: (() -> Unit)? = null) {
         val options = listOf(
-            Settings.COORD_NONE to "原样 · 认为已经是 GCJ-02（地图坐标）",
+            Settings.COORD_NONE to "原样 · 不转换（已经是 GCJ-02 时选这个）",
             Settings.COORD_GCJ02 to "GCJ-02 · 高德/腾讯地图坐标（不转换）",
             Settings.COORD_WGS84 to "WGS-84 · GPS 原始坐标（提交前转 GCJ-02）",
             Settings.COORD_BD09 to "BD-09 · 百度地图坐标（提交前转 GCJ-02）"
         )
-        val index = options.indexOfFirst { it.first == Settings.coordSource }.coerceAtLeast(0)
+        val current =
+            if (useSystemSource) Settings.systemCoordSource else Settings.coordSource
+        val index = options.indexOfFirst { it.first == current }.coerceAtLeast(0)
         MaterialAlertDialogBuilder(requireContext())
-            .setTitle("输入坐标的坐标系")
+            .setTitle(if (useSystemSource) "系统定位给的坐标系" else "你填的坐标的坐标系")
             .setSingleChoiceItems(options.map { it.second }.toTypedArray(), index) { dialog, which ->
-                Settings.coordSource = options[which].first
+                if (useSystemSource) Settings.systemCoordSource = options[which].first
+                else Settings.coordSource = options[which].first
                 dialog.dismiss()
                 refreshHeader()
                 onPicked?.invoke()
@@ -567,7 +577,10 @@ class SignFragment : Fragment() {
         form.etLon.setText(Settings.longitude)
 
         fun renderCoordSource() {
-            form.btnCoordSource.text = "输入坐标系：${Settings.coordSourceShortLabel()}"
+            val useCurrent = form.swUseCurrent.isChecked
+            val src = if (useCurrent) Settings.systemCoordSource else Settings.coordSource
+            val prefix = if (useCurrent) "系统定位坐标系：" else "输入坐标系："
+            form.btnCoordSource.text = prefix + Settings.coordSourceShortLabel(src)
             renderCoordHint(form)
         }
 
@@ -576,18 +589,21 @@ class SignFragment : Fragment() {
             form.tilLat.isEnabled = !useCurrent
             form.tilLon.isEnabled = !useCurrent
             form.tvUseCurrentHint.text = if (useCurrent) {
-                "签到时实时取定位（最多等 15 秒），换算到 GCJ-02 后原样提交；取不到会回退到下面的手填坐标。"
+                "签到时实时取定位（最多等 15 秒）；按下方坐标系处理 —— 原样=系统给什么发什么，" +
+                    "只有 WGS-84 / BD-09 才换算。取不到会回退到下面的手填坐标。"
             } else {
-                "关着：用下面手填的坐标，按所选坐标系换算到 GCJ-02 后原样提交。"
+                "关着：用下面手填的坐标，按所选坐标系处理（原样=一个数字都不动）后提交。"
             }
-            renderCoordHint(form)
+            renderCoordSource()
         }
 
         form.swUseCurrent.isChecked = Settings.useCurrentLocation
         form.swUseCurrent.setOnCheckedChangeListener { _, _ -> renderMode() }
         form.btnPickFavorite.setOnClickListener { showFavoriteLocations(form) }
         form.btnSaveFavorite.setOnClickListener { saveFavoriteLocation(form) }
-        form.btnCoordSource.setOnClickListener { showCoordSourcePicker { renderCoordSource() } }
+        form.btnCoordSource.setOnClickListener {
+            showCoordSourcePicker(form.swUseCurrent.isChecked) { renderCoordSource() }
+        }
         form.etLat.doAfterTextChanged { renderCoordHint(form) }
         form.etLon.doAfterTextChanged { renderCoordHint(form) }
         form.btnTestLocation.setOnClickListener {
@@ -646,7 +662,11 @@ class SignFragment : Fragment() {
         if (!isAdded) return
         val useCurrent = form.swUseCurrent.isChecked
         val hint = if (useCurrent) {
-            "签到时取当前位置 → 换算到 GCJ-02 → 原样提交"
+            when (Settings.systemCoordSource) {
+                Settings.COORD_WGS84 -> "签到时取当前位置 → WGS-84 换算到 GCJ-02 → 提交"
+                Settings.COORD_BD09 -> "签到时取当前位置 → BD-09 换算到 GCJ-02 → 提交"
+                else -> "签到时取当前位置 → 原样提交（系统给什么发什么）"
+            }
         } else {
             val latText = form.etLat.text?.toString()?.trim().orEmpty()
             val lonText = form.etLon.text?.toString()?.trim().orEmpty()
@@ -843,7 +863,8 @@ class SignFragment : Fragment() {
     }
 
     private fun locSummary(): String = when {
-        Settings.useCurrentLocation -> "使用当前位置（签到时取实时定位 → GCJ-02）"
+        Settings.useCurrentLocation ->
+            "使用当前位置（系统给 ${Settings.coordSourceShortLabel(Settings.systemCoordSource)}，提交前统一成 GCJ-02）"
         Settings.latitude.isNotBlank() && Settings.longitude.isNotBlank() ->
             "${Settings.latitude}, ${Settings.longitude} · ${Settings.coordSourceShortLabel()}"
         else -> "未设置"

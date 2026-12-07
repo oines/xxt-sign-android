@@ -170,16 +170,33 @@ object Settings {
     /**
      * 位置签到：签到时**实时获取当前位置**，不再用下面手填的经纬度。
      *
-     * 取到的值同样按 [coordSource] 换算到 GCJ-02 后原样提交：
-     * - 选 [COORD_NONE]（原样）时：gps provider 给的是 WGS-84 → 自动转；其它 provider
-     *   （国产 ROM 的 fused/network、模拟定位）默认当 GCJ-02 用，不转
-     * - 明确选了 WGS-84 / BD-09 时：按选择换算
+     * 系统给的值按 [systemCoordSource] 处理（**不是** [coordSource]，两者分开）：
+     * - [COORD_WGS84]（默认）：WGS→GCJ-02 再发 —— 标准 Android 契约，真机四个 provider 都是 WGS-84
+     * - [COORD_NONE]（原样）/ [COORD_GCJ02]：一个数字都不动（模拟定位注入的就是地图坐标时用这个）
+     * - [COORD_BD09]：BD→GCJ-02 再发
      *
-     * 取不到实时定位时会回退到手填坐标（[latitude] / [longitude]），并在日志里写明。
+     * 取不到实时定位时会回退到手填坐标（[latitude] / [longitude]，按 [coordSource] 处理），
+     * 并在日志里写明。
      */
     var useCurrentLocation: Boolean
         get() = sp.getBoolean("useCurrentLocation", false)
         set(v) = sp.edit().putBoolean("useCurrentLocation", v).apply()
+
+    /**
+     * **系统定位**给出来的坐标是什么坐标系（和手填的 [coordSource] 分开管）。
+     *
+     * 为什么必须分开：同一个人常常「手填地图上抄的 GCJ-02」+「系统定位给 WGS-84」，
+     * 一个全局开关没法同时表达两件事。
+     *
+     * 默认 [COORD_WGS84]：标准 Android 契约就是 `gps`/`fused`/`network` 都返回 WGS-84
+     * （真机实测四个 provider 全是 WGS-84），提交前转一次 GCJ-02 正好是平台要的值。
+     *
+     * 如果用的是「地图取点后原样注入」的模拟定位，系统里已经是 GCJ-02，
+     * 就把它改成 [COORD_GCJ02] 或 [COORD_NONE]（两者都是不转换）。
+     */
+    var systemCoordSource: String
+        get() = sp.getString("systemCoordSource", COORD_WGS84) ?: COORD_WGS84
+        set(v) = sp.edit().putString("systemCoordSource", v).apply()
 
     /**
      * 位置签到：是否用刷课账号的环信长连接接收「秒弹」推送。

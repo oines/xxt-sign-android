@@ -44,7 +44,7 @@
         android:layout_height="wrap_content"
         android:layout_marginTop="2dp"
         android:lineSpacingExtra="2dp"
-        android:text="开启后：签到时等实时定位（最多 15 秒），换算到 GCJ-02 后原样提交；手填坐标只作兜底。"
+        android:text="开启后：签到时等实时定位（最多 15 秒）；坐标按下方的「坐标系」处理 —— 原样=系统给什么发什么（模拟定位一般选这个），只有 WGS-84 / BD-09 才换算。手填坐标只作兜底。"
         android:textColor="@color/muted"
         android:textSize="12sp" />
 

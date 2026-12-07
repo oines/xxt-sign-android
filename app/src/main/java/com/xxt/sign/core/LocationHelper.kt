@@ -530,10 +530,10 @@ object LocationHelper {
      * 位置签到要的是「人此刻在哪」，所以**不秒回缓存、不拿很旧的坐标**：
      * `acceptCachedImmediately = false`、`useCache = false`，等实时值直到 [timeoutMs]。
      *
-     * 坐标系解释规则与 [Settings.coordSource] 一致：
-     *  - 选「原样」/ GCJ-02：[detectLooksGcj] 判不出来时按 provider 猜 ——
-     *    gps 给的是 WGS-84（转一次），fused/network/模拟定位默认已经是 GCJ-02（不转）
-     *  - 选 WGS-84 / BD-09：按声明换算
+     * 换算按 [Settings.systemCoordSource]（和手填的 [Settings.coordSource] 分开）：
+     *  - WGS-84（默认）：WGS→GCJ —— 标准 Android 契约，实测四个 provider 都给 WGS-84
+     *  - 原样 / GCJ-02：一个数字都不动（模拟定位注入的就是地图坐标时用这个）
+     *  - BD-09：BD→GCJ
      */
     suspend fun currentGcj(ctx: Context, timeoutMs: Long = 15_000L): GcjFix? {
         val fix = current(
@@ -551,23 +551,18 @@ object LocationHelper {
             return null
         }
 
-        val declared = Settings.coordSource
-        val treatAsGcj = when (declared) {
-            Settings.COORD_GCJ02 -> true
-            Settings.COORD_WGS84, Settings.COORD_BD09 -> false
-            else -> fix.looksGcj || fix.provider != LocationManager.GPS_PROVIDER
+        val declared = Settings.systemCoordSource
+        val out = when (declared) {
+            Settings.COORD_WGS84 -> GeoCoord.wgsToGcj(lat, lon)
+            Settings.COORD_BD09 -> GeoCoord.bd09ToGcj(lat, lon)
+            // 原样 / GCJ-02：直接发系统给的那两个数字
+            else -> GeoCoord.LatLng(lat, lon)
         }
-        val note = when {
-            declared == Settings.COORD_BD09 -> "系统值按 BD-09 声明换算"
-            declared == Settings.COORD_WGS84 -> "系统值按 WGS-84 声明换算"
-            treatAsGcj -> "系统值视为 GCJ-02（${fix.provider}）"
-            else -> "系统值视为 WGS-84（gps）"
-        }
-        val out = when {
-            declared == Settings.COORD_BD09 -> GeoCoord.bd09ToGcj(lat, lon)
-            declared == Settings.COORD_WGS84 -> GeoCoord.wgsToGcj(lat, lon)
-            treatAsGcj -> GeoCoord.LatLng(lat, lon)
-            else -> GeoCoord.wgsToGcj(lat, lon)
+        val note = when (declared) {
+            Settings.COORD_WGS84 -> "系统值按 WGS-84 换算"
+            Settings.COORD_BD09 -> "系统值按 BD-09 换算"
+            Settings.COORD_GCJ02 -> "系统值视为 GCJ-02，原样提交"
+            else -> "系统值原样提交"
         }
         LogStore.add(
             "[定位] 当前位置：${fix.provider} ${describe(loc)} 精度${fix.accuracy}m ${fix.ageText}" +
