@@ -38,6 +38,11 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <service
+            android:name=".sign.SignPushService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
 
         <activity
             android:name=".ui.CaptchaActivity"

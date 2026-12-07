@@ -53,7 +53,8 @@ object Settings {
         sp = c.getSharedPreferences("xxt_prefs", Context.MODE_PRIVATE)
         // Clear preferences for sign features removed from the UI and request flow.
         sp.edit().remove("address").remove("photo").remove("auto").remove("interval")
-            .remove("lastGoodLat").remove("lastGoodLon").remove("useCurrentLocation").apply()
+            .remove("lastGoodLat").remove("lastGoodLon").remove("useCurrentLocation")
+            .remove("coordSource").remove("submitForm").apply()
     }
 
     var latitude: String
@@ -69,7 +70,7 @@ object Settings {
         val name: String,
         val latitude: String,
         val longitude: String,
-        val coordSource: String
+        val coordSource: String = COORD_NONE
     )
 
     var favoriteLocations: List<FavoriteLocation>
@@ -81,7 +82,7 @@ object Settings {
                 val lat = item.optString("lat").trim()
                 val lon = item.optString("lon").trim()
                 if (name.isBlank() || lat.isBlank() || lon.isBlank()) null
-                else FavoriteLocation(name, lat, lon, item.optString("coordSource", COORD_GCJ02))
+                else FavoriteLocation(name, lat, lon, COORD_NONE)
             }
         }.getOrDefault(emptyList())
         set(value) {
@@ -91,7 +92,7 @@ object Settings {
                     put("name", favorite.name)
                     put("lat", favorite.latitude)
                     put("lon", favorite.longitude)
-                    put("coordSource", favorite.coordSource)
+                    put("coordSource", COORD_NONE)
                 })
             }
             sp.edit().putString("favoriteLocations", array.toString()).apply()
@@ -131,19 +132,11 @@ object Settings {
         set(v) = sp.edit().putString("signCode", v).apply()
 
     /**
-     * **手动输入**坐标所用的坐标系 —— 语义是「我填进去的这串数字是什么坐标系」。
-     *
-     * 用于解释手动填写的坐标是什么坐标系。
-     *
-     * ## 为什么要用户自己声明
-     *
-     * 虚拟定位 App 自己带坐标系选择（WGS-84 / GCJ-02 / BD-09），注入什么完全取决于
-     * 用户在那里选哪个，App 无法推断。猜错就是多转一次：偏移转一次 **531 米**、
-     * 两次 **1063 米** —— 真机事故「实际差 100 米，学习通却提示超出 1015 米」正是这么来的。
+     * 位置签到固定原样提交，不再提供坐标系选择，恒返回 [COORD_NONE]。
      */
     var coordSource: String
-        get() = sp.getString("coordSource", COORD_NONE) ?: COORD_NONE
-        set(v) = sp.edit().putString("coordSource", v).apply()
+        get() = COORD_NONE
+        set(_) {}
 
     /** 坐标系的可读名字，给设置页和日志用 */
     fun coordSourceLabel(v: String = coordSource): String = when (v) {
@@ -162,17 +155,11 @@ object Settings {
     }
 
     /**
-     * **提交给平台的坐标形式** —— 与 [coordSource] 解耦。
-     *
-     * [coordSource] 回答「我填进去的数字是什么坐标系」；
-     * 这个回答「最终发出去的要哪种坐标系」。
-     *
-     * 默认 [SUBMIT_WGS]：平台拿到 WGS 后自己转 GCJ 再算距离。
-     * 如果实测发现平台并不转换，就切到 [SUBMIT_GCJ]。
+     * 位置签到固定原样提交，不再提供提交形式选择，恒返回 [SUBMIT_RAW]。
      */
     var submitForm: String
-        get() = sp.getString("submitForm", SUBMIT_WGS) ?: SUBMIT_WGS
-        set(v) = sp.edit().putString("submitForm", v).apply()
+        get() = SUBMIT_RAW
+        set(_) {}
 
     fun submitFormLabel(v: String = submitForm): String = when (v) {
         SUBMIT_GCJ -> "GCJ-02（地图坐标）"
@@ -197,7 +184,8 @@ object Settings {
     fun migrateCoordShiftOnce() {
         if (sp.getBoolean("coordShiftMigrated", false)) return
         sp.edit()
-            .putString("coordSource", COORD_NONE)
+            .remove("coordSource")
+            .remove("submitForm")
             .remove("coordShift")
             .putBoolean("coordShiftMigrated", true)
             .apply()
@@ -454,4 +442,9 @@ object Settings {
     var homeworkAutoAi: Boolean
         get() = sp.getBoolean("homeworkAutoAi", false)
         set(v) = sp.edit().putBoolean("homeworkAutoAi", v).apply()
+
+    /** 是否开启环信 IM 长连接秒弹监听 */
+    var imPushEnabled: Boolean
+        get() = sp.getBoolean("imPushEnabled", false)
+        set(v) = sp.edit().putBoolean("imPushEnabled", v).apply()
 }
