@@ -550,6 +550,11 @@ object LocationHelper {
             LogStore.add("[定位] 取到的坐标非法：$lat,$lon", false)
             return null
         }
+        // 部分模拟定位会灌 (-1,-1) 占位，发上去等于没定位
+        if (lat == -1.0 && lon == -1.0) {
+            LogStore.add("[定位] 取到的是 (-1,-1) 占位坐标，已丢弃", false)
+            return null
+        }
 
         val declared = Settings.systemCoordSource
         val out = when (declared) {
@@ -584,6 +589,10 @@ object LocationHelper {
     @Volatile
     private var gcjCached: Pair<Long, GcjFix>? = null
 
+    /** 缓存是按哪个「系统定位坐标系」算出来的；改设置后必须失效，否则会继续用旧口径 */
+    @Volatile
+    private var gcjCachedSource: String = ""
+
     /**
      * 带 90 秒复用的 [currentGcj]（位置签到实际走这个）。
      *
@@ -591,21 +600,27 @@ object LocationHelper {
      * 每个账号都会走到位置这一步。不去重的话会同时开 N 个定位订阅、
      * 各等十几秒，还可能拿到几个不同的坐标。这里用一把锁做单飞 +
      * 90 秒内复用同一份结果（人不会在 90 秒里换一栋楼）。
+     *
+     * 复用的前提是**坐标系设置没变**：改了 [Settings.systemCoordSource] 就重新取。
      */
     suspend fun currentGcjShared(
         ctx: Context,
         maxAgeMs: Long = 90_000L,
         timeoutMs: Long = 15_000L
     ): GcjFix? {
+        val declared = Settings.systemCoordSource
         gcjCached?.let { (at, fix) ->
-            if (System.currentTimeMillis() - at <= maxAgeMs) return fix
+            if (gcjCachedSource == declared && System.currentTimeMillis() - at <= maxAgeMs) return fix
         }
         return gcjCacheLock.withLock {
             gcjCached?.let { (at, fix) ->
-                if (System.currentTimeMillis() - at <= maxAgeMs) return@withLock fix
+                if (gcjCachedSource == declared && System.currentTimeMillis() - at <= maxAgeMs) {
+                    return@withLock fix
+                }
             }
             val fix = currentGcj(ctx, timeoutMs) ?: return@withLock null
             gcjCached = System.currentTimeMillis() to fix
+            gcjCachedSource = declared
             fix
         }
     }

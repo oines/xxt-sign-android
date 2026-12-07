@@ -586,8 +586,14 @@ class SignFragment : Fragment() {
 
         fun renderMode() {
             val useCurrent = form.swUseCurrent.isChecked
+            // TextInputLayout.setEnabled 不会连子控件一起禁用，EditText 得单独设
             form.tilLat.isEnabled = !useCurrent
             form.tilLon.isEnabled = !useCurrent
+            form.etLat.isEnabled = !useCurrent
+            form.etLon.isEnabled = !useCurrent
+            // 收藏的是手填坐标，使用当前位置时没有意义
+            form.btnPickFavorite.isEnabled = !useCurrent
+            form.btnSaveFavorite.isEnabled = !useCurrent
             form.tvUseCurrentHint.text = if (useCurrent) {
                 "签到时实时取定位（最多等 15 秒）；按下方坐标系处理 —— 原样=系统给什么发什么，" +
                     "只有 WGS-84 / BD-09 才换算。取不到会回退到下面的手填坐标。"
@@ -598,7 +604,11 @@ class SignFragment : Fragment() {
         }
 
         form.swUseCurrent.isChecked = Settings.useCurrentLocation
-        form.swUseCurrent.setOnCheckedChangeListener { _, _ -> renderMode() }
+        form.swUseCurrent.setOnCheckedChangeListener { _, checked ->
+            renderMode()
+            // 打开就顺手要权限：不然签到时才发现没权限，只会得到一句「拿不到定位」
+            if (checked) runWithLocationPermission { }
+        }
         form.btnPickFavorite.setOnClickListener { showFavoriteLocations(form) }
         form.btnSaveFavorite.setOnClickListener { saveFavoriteLocation(form) }
         form.btnCoordSource.setOnClickListener {
@@ -648,8 +658,12 @@ class SignFragment : Fragment() {
                 dialog.dismiss()
                 refreshHeader()
                 showStatus(
-                    if (useCurrent) "位置设置已保存：签到时取当前位置（GCJ-02）"
-                    else "位置设置已保存：${Settings.coordSourceShortLabel()} → GCJ-02"
+                    if (useCurrent) {
+                        val src = Settings.coordSourceShortLabel(Settings.systemCoordSource)
+                        "位置设置已保存：签到时取当前位置（系统给 $src，提交前统一成 GCJ-02）"
+                    } else {
+                        "位置设置已保存：${Settings.coordSourceShortLabel()} → 提交值按上面提示"
+                    }
                 )
                 then?.invoke()
             }
@@ -863,8 +877,14 @@ class SignFragment : Fragment() {
     }
 
     private fun locSummary(): String = when {
-        Settings.useCurrentLocation ->
-            "使用当前位置（系统给 ${Settings.coordSourceShortLabel(Settings.systemCoordSource)}，提交前统一成 GCJ-02）"
+        Settings.useCurrentLocation -> {
+            val src = Settings.coordSourceShortLabel(Settings.systemCoordSource)
+            when (Settings.systemCoordSource) {
+                Settings.COORD_WGS84, Settings.COORD_BD09 ->
+                    "使用当前位置（系统给 $src → 换算到 GCJ-02 提交）"
+                else -> "使用当前位置（系统给 $src，原样提交）"
+            }
+        }
         Settings.latitude.isNotBlank() && Settings.longitude.isNotBlank() ->
             "${Settings.latitude}, ${Settings.longitude} · ${Settings.coordSourceShortLabel()}"
         else -> "未设置"
