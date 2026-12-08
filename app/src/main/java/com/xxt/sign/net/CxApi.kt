@@ -710,28 +710,6 @@ class CxApi(private val s: CxSession) {
                 String.format(java.util.Locale.US, "%.6f", bd.lon)
             )
         }
-
-        /**
-         * 把手填坐标按声明的坐标系换算到 **GCJ-02** 后提交（保留兼容单测）。
-         */
-        fun resolveGcjLocation(
-            latText: String,
-            lonText: String,
-            source: String,
-            address: String = ""
-        ): SignLocation? {
-            val base = resolveRawLocation(latText, lonText, address) ?: return null
-            val lat = base.lat.toDouble()
-            val lon = base.lon.toDouble()
-            val gcj = com.xxt.sign.core.GeoCoord.toGcjTarget(lat, lon, source)
-            val moved = kotlin.math.abs(gcj.lat - lat) > 1e-9 || kotlin.math.abs(gcj.lon - lon) > 1e-9
-            if (!moved) return base
-            return SignLocation(
-                address,
-                String.format(java.util.Locale.US, "%.6f", gcj.lat),
-                String.format(java.util.Locale.US, "%.6f", gcj.lon)
-            )
-        }
     }
 }
 

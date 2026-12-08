@@ -551,7 +551,8 @@ class SignFragment : Fragment() {
         val options = listOf(
             Settings.COORD_WGS84 to "WGS-84 · Android 原生定位（默认，自动转 BD-09）",
             Settings.COORD_GCJ02 to "GCJ-02 · 模拟定位注入高德/腾讯坐标（自动转 BD-09）",
-            Settings.COORD_BD09 to "BD-09 · 模拟定位已直接注入百度坐标（原样使用）"
+            Settings.COORD_BD09 to "BD-09 · 模拟定位已直接注入百度坐标（原样使用）",
+            Settings.COORD_NONE to "原样 · 不做任何转换（等价于 BD-09，历史配置兼容）"
         )
         val index = options.indexOfFirst { it.first == current }.coerceAtLeast(0)
         MaterialAlertDialogBuilder(requireContext())
@@ -583,19 +584,36 @@ class SignFragment : Fragment() {
             } else {
                 val fav = Settings.matchedFavoriteName(valid.lat, valid.lon)
                 form.tvSubmitPreview.visibility = View.VISIBLE
-                form.tvSubmitPreview.text = "将原样提交：${valid.lat}, ${valid.lon}（BD-09" +
-                    (fav?.let { " · $it" } ?: "") + "）"
+                form.tvSubmitPreview.text = "将原样提交：${valid.lat}, ${valid.lon}" +
+                    (fav?.let { " · $it" } ?: "") + "（不做换算，填什么发什么）"
             }
+        }
+
+        /** 老版本存的是 GCJ-02/WGS-84，直接原样发会偏一个百度偏移；提醒一次 */
+        fun renderLegacyHint() {
+            if (selectedUseCurrent) return
+            val latText = form.etLat.text?.toString()?.trim().orEmpty()
+            val lonText = form.etLon.text?.toString()?.trim().orEmpty()
+            CxApi.resolveRawLocation(latText, lonText) ?: return
+            if (Settings.coordSource == Settings.COORD_BD09) return
+            form.tvLocStatus.visibility = View.VISIBLE
+            form.tvLocStatus.text =
+                "当前保存的是旧版坐标（${Settings.coordSourceLabel()}）。若它来自高德/腾讯地图，" +
+                    "点「粘贴 / 坐标转换」转成 BD-09 再保存 —— 平台按 BD-09 比对，差约 900 米。"
         }
 
         fun renderSystemSource() {
             form.btnSystemCoordSource.text =
                 "定位源坐标系：${Settings.coordSourceShortLabel(selectedSystemSource)}"
-            form.tvRealtimeHint.text = when (selectedSystemSource) {
-                Settings.COORD_WGS84 -> "系统定位（WGS-84）→ 自动换算为 BD-09 提交"
-                Settings.COORD_GCJ02 -> "系统定位（GCJ-02）→ 自动换算为 BD-09 提交"
-                else -> "系统定位（BD-09）→ 原样直接提交"
+            val how = when (selectedSystemSource) {
+                Settings.COORD_WGS84 -> "WGS-84 → BD-09"
+                Settings.COORD_GCJ02 -> "GCJ-02 → BD-09"
+                Settings.COORD_BD09 -> "BD-09 原样"
+                else -> "原样（不转换）"
             }
+            form.tvRealtimeHint.text =
+                if (selectedUseCurrent) "签到时实时定位：$how"
+                else "点「获取当前坐标并填入」时：$how"
         }
 
         fun renderMode() {
@@ -673,6 +691,7 @@ class SignFragment : Fragment() {
         }
 
         renderMode()
+        renderLegacyHint()
 
         dialog.setOnDismissListener {
             fetchJob?.cancel()
@@ -739,7 +758,10 @@ class SignFragment : Fragment() {
             "当前框内是高德/腾讯坐标 (GCJ-02) → 转为 BD-09",
             "当前框内是原生 GPS 坐标 (WGS-84) → 转为 BD-09"
         )
-        if (lastFetchedFix != null) {
+        val fetchedMock = lastFetchedFix?.let {
+            LocationHelper.toBd09Fix(it, Settings.systemCoordSource)?.isMock
+        } == true
+        if (fetchedMock) {
             items += "刚才获取的定位是模拟定位：原样填入（不转换）"
             items += "刚才获取的定位是高德模拟定位：按 GCJ-02 → BD-09 重算"
         }

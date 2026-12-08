@@ -97,75 +97,18 @@ object GeoCoord {
     /**
      * 把输入坐标按声明坐标系换算到 **BD-09（学习通官方 `bd09ll`）**。
      *
-     * 官方学习通 Android App（`LocationUtils` + `CLIENT_USER_LOCATION` 原生桥）全程使用百度
-     * `bd09ll` 提交给 `/pptSign/stuSignajax`：
+     * 官方 App 的证据链：`com.chaoxing.mobile.e` 里 `SDKInitializer.setCoordType(BD09LL)`；
+     * 定位客户端 `qt9` / `gtd` 都 `setCoorType("bd09ll")`；`CLIENT_USER_LOCATION` 原生桥
+     * （`i77`）把 `BDLocation` 的经纬度原样交给签到 H5，并用同一份 lat/lon 算 `signToken`。
+     *
      * - [Settings.COORD_NONE] / [Settings.COORD_BD09]：认为已是 BD-09，原样不动
-     * - [Settings.COORD_GCJ02]：GCJ-02 → BD-09（高德/腾讯地图坐标）
+     * - [Settings.COORD_GCJ02]：GCJ-02 → BD-09（高德/腾讯地图坐标，偏移约 0.9 km）
      * - [Settings.COORD_WGS84]：WGS-84 → GCJ-02 → BD-09（Android 原生系统定位）
      */
     fun toBd09Target(lat: Double, lon: Double, source: String): LatLng = when (source) {
         Settings.COORD_WGS84 -> wgsToBd09(lat, lon)
         Settings.COORD_GCJ02 -> if (outOfChina(lat, lon)) LatLng(lat, lon) else gcjToBd09(lat, lon)
         else -> LatLng(lat, lon)
-    }
-
-    /**
-     * 把「用户输入坐标所用的坐标系」换算成**学习通平台接受的坐标系**。
-     *
-     * ## 平台要的是 WGS-84，不是 GCJ-02
-     *
-     * 真机实测（2026-11-26）：提交 GCJ-02 坐标 `31.889100,118.902199`（离教室 112 米），
-     * 学习通报「超出签到范围 1001 米」。把同样的值当 WGS 转一次 GCJ 后离教室 431 米 ——
-     * 说明**服务端自己会做一次 WGS→GCJ 再算距离**。
-     *
-     * 反之，「原样提交系统 GPS 的 WGS 值」能签到成功。
-     *
-     * 所以这里统一换算到 WGS-84：
-     *
-     * - [Settings.COORD_NONE] / [Settings.COORD_WGS84]：原样（已经是 WGS）
-     * - [Settings.COORD_GCJ02]：GCJ→WGS 反解（平台再转会正好还原成地图上的点）
-     * - [Settings.COORD_BD09]：BD→GCJ→WGS
-     */
-    fun toPlatform(lat: Double, lon: Double, source: String): LatLng = when (source) {
-        Settings.COORD_GCJ02 -> gcjToWgs(lat, lon)
-        Settings.COORD_BD09 -> {
-            val g = bd09ToGcj(lat, lon)
-            gcjToWgs(g.lat, g.lon)
-        }
-        else -> LatLng(lat, lon)
-    }
-
-    /**
-     * 把「你填的那串数字 / 系统给的定位」按其坐标系换算到 **GCJ-02**。
-     *
-     * 现在的提交口径是：**先统一换算到 GCJ-02，再原样发出**。
-     * 学习通按地图坐标比对教师标注点，所以只要坐标系选对，
-     * 发出去的值就是地图上那个点，既不会被再转一次，也不会偏 531 米。
-     *
-     * - [Settings.COORD_NONE] / [Settings.COORD_GCJ02]：认为已经是 GCJ-02（一个数字都不动）
-     * - [Settings.COORD_WGS84]：WGS→GCJ
-     * - [Settings.COORD_BD09]：BD→GCJ
-     */
-    fun toGcjTarget(lat: Double, lon: Double, source: String): LatLng = when (source) {
-        Settings.COORD_WGS84 -> wgsToGcj(lat, lon)
-        Settings.COORD_BD09 -> bd09ToGcj(lat, lon)
-        else -> LatLng(lat, lon)
-    }
-
-    /**
-     * 【历史】出站换算：把「已归一化成 WGS-84 的坐标」按提交形式变成最终值。
-     *
-     * 签到流程已经不再调用它（现在恒为「换算到 GCJ-02 后原样提交」），
-     * 保留函数是为了 [SubmitFormTest] 那条对照实验的记录还在。
-     *
-     * @param wgs      归一化后的 WGS-84 坐标
-     * @param original 用户/系统给的原始值（[Settings.SUBMIT_RAW] 时原样发这个）
-     * @param form     提交形式
-     */
-    fun applySubmitForm(wgs: LatLng, original: LatLng, form: String): LatLng = when (form) {
-        Settings.SUBMIT_GCJ -> wgsToGcj(wgs.lat, wgs.lon)
-        Settings.SUBMIT_RAW -> original
-        else -> wgs
     }
 
     private const val PI = 3.141592653589793

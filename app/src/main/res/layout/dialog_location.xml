@@ -143,7 +143,7 @@
                 android:textColor="@color/muted"
                 android:textSize="12sp"
                 android:visibility="gone"
-                tools:text="将原样提交：31.895262, 118.909803（BD-09）"
+                tools:text="将原样提交：31.895262, 118.909803 · 一教302（不做换算）"
                 tools:visibility="visible" />
         </LinearLayout>
 
@@ -162,27 +162,29 @@
                 android:lineSpacingExtra="2dp"
                 android:text="使用当前位置模式：每次位置签到时自动获取实时定位（最多等 15 秒），并换算为百度坐标（BD-09）提交，适合走班上课与秒弹一键签到。\n\n若室内实时定位失败会直接提示，不会误用旧的固定坐标。"
                 android:textSize="13sp" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnSystemCoordSource"
-                style="@style/Widget.Material3.Button.OutlinedButton"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:minHeight="48dp"
-                android:text="定位源坐标系：WGS-84"
-                android:textSize="14sp" />
-
-            <TextView
-                android:id="@+id/tvRealtimeHint"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:lineSpacingExtra="2dp"
-                android:text="系统定位（WGS-84）→ 自动换算为 BD-09 提交"
-                android:textColor="@color/muted"
-                android:textSize="12sp" />
         </LinearLayout>
+
+        <!-- 定位源坐标系：两个模式都要用 —— 固定模式用于「获取当前坐标并填入」，
+             实时模式用于签到时取定位。放在模式外面，固定模式下也能改。 -->
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnSystemCoordSource"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:minHeight="48dp"
+            android:text="定位源坐标系：WGS-84"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/tvRealtimeHint"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:lineSpacingExtra="2dp"
+            android:text="系统定位（WGS-84）→ 自动换算为 BD-09 提交"
+            android:textColor="@color/muted"
+            android:textSize="12sp" />
 
         <!-- 底部辅助行：粘贴/转换 + 定位诊断 -->
         <LinearLayout

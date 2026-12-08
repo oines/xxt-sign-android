@@ -24,8 +24,8 @@ android {
         applicationId = "com.xxt.sign"
         minSdk = 24
         targetSdk = 34
-        versionCode = 78
-        versionName = "1.15.0-beta2"
+        versionCode = 79
+        versionName = "1.15.0-beta3"
 
         // 环信 IM SDK 自带 4 个 ABI 的原生库（未压缩 14.5 MB）。只保留 arm64-v8a：
         // 现在在用的机器都是 64 位，x86/x86_64 只是模拟器用，armeabi-v7a 是 32 位老机。
