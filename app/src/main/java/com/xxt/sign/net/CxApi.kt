@@ -568,6 +568,10 @@ class CxApi(private val s: CxSession) {
             LogStore.add("[签到] 位置：采用服务端返回的教师坐标 ${teacherLoc.lat},${teacherLoc.lon}", true)
             return teacherLoc
         }
+        if (lat.isNotBlank() || lon.isNotBlank()) {
+            // 服务端给了 0,0 / -1,-1 这类占位值：说清楚为什么没用它，否则日志会像“凭空换了个坐标”
+            LogStore.add("[签到] 位置：服务端教师坐标不可用（$lat,$lon），改用本次设置", false)
+        }
 
         val s = com.xxt.sign.core.Settings
 
@@ -646,7 +650,12 @@ class CxApi(private val s: CxSession) {
 
         /**
          * 校验并构造**原样使用**的定位坐标（教师坐标、或调用方已经换算好的值）。
-         * 过滤空值、非数字、越界以及 `-1,-1` 占位坐标。
+         *
+         * 过滤：空值、非数字、越界，以及服务端两种占位值 ——
+         *  - `-1,-1`：教师端没填位置时的默认值
+         *  - `0,0`（Null Island）：老师没在地图上标点时服务端下发的值；
+         *    以前没挡，导致日志写「采用服务端返回的教师坐标 0,0」并把 0,0 提交上去，
+         *    完全绕过了用户自己设置的坐标，必然报「超出签到范围」。
          */
         fun resolveRawLocation(latText: String, lonText: String, address: String = ""): SignLocation? {
             val cleanLat = latText.trim()
@@ -656,6 +665,7 @@ class CxApi(private val s: CxSession) {
             if (!lat.isFinite() || !lon.isFinite()) return null
             if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
             if (lat == -1.0 && lon == -1.0) return null
+            if (lat == 0.0 && lon == 0.0) return null
             return SignLocation(address, cleanLat, cleanLon)
         }
 

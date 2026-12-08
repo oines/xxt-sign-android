@@ -66,6 +66,10 @@ class GcjSubmitTest {
     fun rejectsInvalidOrPlaceholderCoordinates() {
         assertNull(CxApi.resolveGcjLocation("", "118.902002", Settings.COORD_NONE))
         assertNull(CxApi.resolveGcjLocation("-1", "-1", Settings.COORD_NONE))
+        // 老师没标点时服务端给 0,0（Null Island），必须当成占位值丢掉
+        assertNull(CxApi.resolveGcjLocation("0", "0", Settings.COORD_NONE))
+        assertNull(CxApi.resolveGcjLocation("0.0", "0.0", Settings.COORD_NONE))
+        assertNull(CxApi.resolveRawLocation("0", "0"))
         assertNull(CxApi.resolveGcjLocation("95.0", "118.9", Settings.COORD_NONE))
         assertNull(CxApi.resolveGcjLocation("31.8", "181.0", Settings.COORD_NONE))
         assertNull(CxApi.resolveGcjLocation("NaN", "118.9", Settings.COORD_NONE))
