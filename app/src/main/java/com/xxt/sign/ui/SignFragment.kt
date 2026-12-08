@@ -1,6 +1,9 @@
 package com.xxt.sign.ui
 
 import android.Manifest
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -12,6 +15,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.Fragment
@@ -45,6 +49,7 @@ import com.xxt.sign.sign.SignPlanner
 import com.xxt.sign.sign.SignPushService
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -541,31 +546,19 @@ class SignFragment : Fragment() {
 
     // ---------------------------------------------------------- 设置
 
-    /**
-     * 选坐标系。
-     *
-     * [useSystemSource] = true 改的是「系统定位给的是什么坐标系」（[Settings.systemCoordSource]），
-     * false 改的是「我填的这串数字是什么坐标系」（[Settings.coordSource]）。
-     * 两者必须分开：很多人手填地图上抄的 GCJ-02，而系统定位给的是 WGS-84。
-     */
-    private fun showCoordSourcePicker(useSystemSource: Boolean, onPicked: (() -> Unit)? = null) {
+    /** 选择系统定位来源坐标系（默认 WGS-84 → 自动转 BD-09；模拟定位可按注入坐标系调整） */
+    private fun showSystemCoordPicker(current: String, onPicked: (String) -> Unit) {
         val options = listOf(
-            Settings.COORD_NONE to "原样 · 不转换（已经是 GCJ-02 时选这个）",
-            Settings.COORD_GCJ02 to "GCJ-02 · 高德/腾讯地图坐标（不转换）",
-            Settings.COORD_WGS84 to "WGS-84 · GPS 原始坐标（提交前转 GCJ-02）",
-            Settings.COORD_BD09 to "BD-09 · 百度地图坐标（提交前转 GCJ-02）"
+            Settings.COORD_WGS84 to "WGS-84 · Android 原生定位（默认，自动转 BD-09）",
+            Settings.COORD_GCJ02 to "GCJ-02 · 模拟定位注入高德/腾讯坐标（自动转 BD-09）",
+            Settings.COORD_BD09 to "BD-09 · 模拟定位已直接注入百度坐标（原样使用）"
         )
-        val current =
-            if (useSystemSource) Settings.systemCoordSource else Settings.coordSource
         val index = options.indexOfFirst { it.first == current }.coerceAtLeast(0)
         MaterialAlertDialogBuilder(requireContext())
-            .setTitle(if (useSystemSource) "系统定位给的坐标系" else "你填的坐标的坐标系")
+            .setTitle("系统定位来源坐标系")
             .setSingleChoiceItems(options.map { it.second }.toTypedArray(), index) { dialog, which ->
-                if (useSystemSource) Settings.systemCoordSource = options[which].first
-                else Settings.coordSource = options[which].first
                 dialog.dismiss()
-                refreshHeader()
-                onPicked?.invoke()
+                onPicked(options[which].first)
             }
             .setNegativeButton("取消", null)
             .show()
@@ -575,62 +568,43 @@ class SignFragment : Fragment() {
         val form = DialogLocationBinding.inflate(layoutInflater)
         form.etLat.setText(Settings.latitude)
         form.etLon.setText(Settings.longitude)
+        var selectedUseCurrent = Settings.useCurrentLocation
+        var selectedSystemSource = Settings.systemCoordSource
+        var lastFetchedFix: LocationHelper.Fix? = null
+        var fetchJob: Job? = null
+        var testJob: Job? = null
 
-        fun renderCoordSource() {
-            val useCurrent = form.swUseCurrent.isChecked
-            val src = if (useCurrent) Settings.systemCoordSource else Settings.coordSource
-            val prefix = if (useCurrent) "系统定位坐标系：" else "输入坐标系："
-            form.btnCoordSource.text = prefix + Settings.coordSourceShortLabel(src)
-            renderCoordHint(form)
+        fun renderPreview() {
+            val latText = form.etLat.text?.toString()?.trim().orEmpty()
+            val lonText = form.etLon.text?.toString()?.trim().orEmpty()
+            val valid = CxApi.resolveRawLocation(latText, lonText)
+            if (valid == null) {
+                form.tvSubmitPreview.visibility = View.GONE
+            } else {
+                val fav = Settings.matchedFavoriteName(valid.lat, valid.lon)
+                form.tvSubmitPreview.visibility = View.VISIBLE
+                form.tvSubmitPreview.text = "将原样提交：${valid.lat}, ${valid.lon}（BD-09" +
+                    (fav?.let { " · $it" } ?: "") + "）"
+            }
+        }
+
+        fun renderSystemSource() {
+            form.btnSystemCoordSource.text =
+                "定位源坐标系：${Settings.coordSourceShortLabel(selectedSystemSource)}"
+            form.tvRealtimeHint.text = when (selectedSystemSource) {
+                Settings.COORD_WGS84 -> "系统定位（WGS-84）→ 自动换算为 BD-09 提交"
+                Settings.COORD_GCJ02 -> "系统定位（GCJ-02）→ 自动换算为 BD-09 提交"
+                else -> "系统定位（BD-09）→ 原样直接提交"
+            }
         }
 
         fun renderMode() {
-            val useCurrent = form.swUseCurrent.isChecked
-            // TextInputLayout.setEnabled 不会连子控件一起禁用，EditText 得单独设
-            form.tilLat.isEnabled = !useCurrent
-            form.tilLon.isEnabled = !useCurrent
-            form.etLat.isEnabled = !useCurrent
-            form.etLon.isEnabled = !useCurrent
-            // 收藏的是手填坐标，使用当前位置时没有意义
-            form.btnPickFavorite.isEnabled = !useCurrent
-            form.btnSaveFavorite.isEnabled = !useCurrent
-            form.tvUseCurrentHint.text = if (useCurrent) {
-                "签到时实时取定位（最多等 15 秒）；按下方坐标系处理 —— 原样=系统给什么发什么，" +
-                    "只有 WGS-84 / BD-09 才换算。取不到会回退到下面的手填坐标。"
-            } else {
-                "关着：用下面手填的坐标，按所选坐标系处理（原样=一个数字都不动）后提交。"
-            }
-            renderCoordSource()
+            form.groupFixed.visibility = if (selectedUseCurrent) View.GONE else View.VISIBLE
+            form.groupRealtime.visibility = if (selectedUseCurrent) View.VISIBLE else View.GONE
+            form.btnPasteOrConvert.visibility = if (selectedUseCurrent) View.GONE else View.VISIBLE
+            renderSystemSource()
+            renderPreview()
         }
-
-        form.swUseCurrent.isChecked = Settings.useCurrentLocation
-        form.swUseCurrent.setOnCheckedChangeListener { _, checked ->
-            renderMode()
-            // 打开就顺手要权限：不然签到时才发现没权限，只会得到一句「拿不到定位」
-            if (checked) runWithLocationPermission { }
-        }
-        form.btnPickFavorite.setOnClickListener { showFavoriteLocations(form) }
-        form.btnSaveFavorite.setOnClickListener { saveFavoriteLocation(form) }
-        form.btnCoordSource.setOnClickListener {
-            showCoordSourcePicker(form.swUseCurrent.isChecked) { renderCoordSource() }
-        }
-        form.etLat.doAfterTextChanged { renderCoordHint(form) }
-        form.etLon.doAfterTextChanged { renderCoordHint(form) }
-        form.btnTestLocation.setOnClickListener {
-            runWithLocationPermission {
-                form.tvLocTest.visibility = View.VISIBLE
-                form.tvLocTest.text = "正在检查定位服务…"
-                viewLifecycleOwner.lifecycleScope.launch {
-                    form.tvLocTest.text = withContext(Dispatchers.IO) {
-                        runCatching { LocationHelper.selfTest(requireContext()) }
-                            .getOrElse { "定位检查失败：${it.message ?: it.javaClass.simpleName}" }
-                    }
-                }
-            }
-        }
-
-        renderCoordSource()
-        renderMode()
 
         val dialog = MaterialAlertDialogBuilder(requireContext())
             .setTitle("位置签到")
@@ -638,31 +612,115 @@ class SignFragment : Fragment() {
             .setPositiveButton("保存", null)
             .setNegativeButton("取消", null)
             .create()
+
+        form.toggleLocationMode.check(
+            if (selectedUseCurrent) R.id.btnModeRealtime else R.id.btnModeFixed
+        )
+        form.toggleLocationMode.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val nowRealtime = checkedId == R.id.btnModeRealtime
+            if (selectedUseCurrent == nowRealtime) return@addOnButtonCheckedListener
+            selectedUseCurrent = nowRealtime
+            renderMode()
+            if (nowRealtime) runWithLocationPermission { }
+        }
+
+        form.btnPickFavorite.setOnClickListener { showFavoriteLocations(form) { renderPreview() } }
+        form.btnSaveFavorite.setOnClickListener { saveFavoriteLocation(form) { renderPreview() } }
+        form.btnSystemCoordSource.setOnClickListener {
+            showSystemCoordPicker(selectedSystemSource) { picked ->
+                selectedSystemSource = picked
+                renderSystemSource()
+            }
+        }
+        form.btnFillCurrentLocation.setOnClickListener {
+            runWithLocationPermission {
+                if (!isAdded || !dialog.isShowing) return@runWithLocationPermission
+                fetchJob?.cancel()
+                fetchJob = fetchAndFillCurrentLocation(form, dialog, selectedSystemSource) { rawFix ->
+                    lastFetchedFix = rawFix
+                    renderPreview()
+                }
+            }
+        }
+        form.btnPasteOrConvert.setOnClickListener {
+            showPasteOrConvertDialog(form, lastFetchedFix) { newSystemSource ->
+                if (newSystemSource != null) {
+                    selectedSystemSource = newSystemSource
+                    renderSystemSource()
+                }
+                renderPreview()
+            }
+        }
+        form.etLat.doAfterTextChanged { renderPreview() }
+        form.etLon.doAfterTextChanged { renderPreview() }
+        form.btnTestLocation.setOnClickListener {
+            runWithLocationPermission {
+                if (!isAdded || !dialog.isShowing) return@runWithLocationPermission
+                form.tvLocTest.visibility = View.VISIBLE
+                form.tvLocTest.text = "正在检查定位服务…"
+                testJob?.cancel()
+                testJob = viewLifecycleOwner.lifecycleScope.launch {
+                    val report = withContext(Dispatchers.IO) {
+                        runCatching { LocationHelper.selfTest(requireContext().applicationContext) }
+                            .getOrElse { "定位检查失败：${it.message ?: it.javaClass.simpleName}" }
+                    }
+                    if (isAdded && dialog.isShowing) {
+                        form.tvLocTest.text = report
+                    }
+                }
+            }
+        }
+
+        renderMode()
+
+        dialog.setOnDismissListener {
+            fetchJob?.cancel()
+            testJob?.cancel()
+            pendingLocationAction = null
+        }
         dialog.setOnShowListener {
             dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
                 val latText = form.etLat.text?.toString()?.trim().orEmpty()
                 val lonText = form.etLon.text?.toString()?.trim().orEmpty()
-                val useCurrent = form.swUseCurrent.isChecked
-                if (!useCurrent) {
+                if (!selectedUseCurrent) {
                     val lat = latText.toDoubleOrNull()
                     val lon = lonText.toDoubleOrNull()
                     val invalidLat = latText.isBlank() || lat == null || !lat.isFinite() || lat !in -90.0..90.0
                     val invalidLon = lonText.isBlank() || lon == null || !lon.isFinite() || lon !in -180.0..180.0
-                    form.tilLat.error = if (invalidLat) "请输入 -90 至 90 的纬度，或打开「使用当前位置」" else null
-                    form.tilLon.error = if (invalidLon) "请输入 -180 至 180 的经度，或打开「使用当前位置」" else null
-                    if (invalidLat || invalidLon) return@setOnClickListener
+                    val placeholder = !invalidLat && !invalidLon &&
+                        ((lat == 0.0 && lon == 0.0) || (lat == -1.0 && lon == -1.0))
+                    form.tilLat.error = when {
+                        invalidLat -> "请输入 -90 至 90 的纬度，或点击「获取当前坐标并填入」"
+                        placeholder -> "0,0 / -1,-1 是无效占位坐标"
+                        else -> null
+                    }
+                    form.tilLon.error = when {
+                        invalidLon -> "请输入 -180 至 180 的经度，或点击「获取当前坐标并填入」"
+                        placeholder -> "0,0 / -1,-1 是无效占位坐标"
+                        else -> null
+                    }
+                    if (invalidLat || invalidLon || placeholder) return@setOnClickListener
+                    Settings.latitude = latText
+                    Settings.longitude = lonText
+                    Settings.coordSource = Settings.COORD_BD09
+                } else if (CxApi.resolveRawLocation(latText, lonText) != null) {
+                    // 实时模式下如果框内有合法固定坐标，一并顺手保存，切回固定模式不丢
+                    Settings.latitude = latText
+                    Settings.longitude = lonText
                 }
-                Settings.useCurrentLocation = useCurrent
-                Settings.latitude = latText
-                Settings.longitude = lonText
+                Settings.useCurrentLocation = selectedUseCurrent
+                Settings.systemCoordSource = selectedSystemSource
+                LocationHelper.invalidateBd09Cache()
                 dialog.dismiss()
                 refreshHeader()
                 showStatus(
-                    if (useCurrent) {
-                        val src = Settings.coordSourceShortLabel(Settings.systemCoordSource)
-                        "位置设置已保存：签到时取当前位置（系统给 $src，提交前统一成 GCJ-02）"
+                    if (selectedUseCurrent) {
+                        "已切换为「使用当前位置」（${Settings.systemCoordLabel(selectedSystemSource)}）"
                     } else {
-                        "位置设置已保存：${Settings.coordSourceShortLabel()} → 提交值按上面提示"
+                        val fav = Settings.matchedFavoriteName(latText, lonText)
+                        val label = fav?.let { "$it · $latText, $lonText" } ?: "$latText, $lonText"
+                        "固定坐标已保存：$label（BD-09 原样提交）"
                     }
                 )
                 then?.invoke()
@@ -671,49 +729,232 @@ class SignFragment : Fragment() {
         dialog.show()
     }
 
-    /** 把「实际会提交什么」算给用户看：拿地图一对就知道坐标系选得对不对 */
-    private fun renderCoordHint(form: DialogLocationBinding) {
-        if (!isAdded) return
-        val useCurrent = form.swUseCurrent.isChecked
-        val hint = if (useCurrent) {
-            when (Settings.systemCoordSource) {
-                Settings.COORD_WGS84 -> "签到时取当前位置 → WGS-84 换算到 GCJ-02 → 提交"
-                Settings.COORD_BD09 -> "签到时取当前位置 → BD-09 换算到 GCJ-02 → 提交"
-                else -> "签到时取当前位置 → 原样提交（系统给什么发什么）"
-            }
-        } else {
-            val latText = form.etLat.text?.toString()?.trim().orEmpty()
-            val lonText = form.etLon.text?.toString()?.trim().orEmpty()
-            val loc = CxApi.resolveGcjLocation(latText, lonText, Settings.coordSource)
-            if (loc == null) {
-                ""
-            } else {
-                val same = loc.lat == latText && loc.lon == lonText
-                "将提交：${loc.lat}, ${loc.lon}（GCJ-02" +
-                    (if (same) "，就是填的这两个数" else "，已按 ${Settings.coordSourceShortLabel()} 换算") + "）"
-            }
+    private fun showPasteOrConvertDialog(
+        form: DialogLocationBinding,
+        lastFetchedFix: LocationHelper.Fix?,
+        onDone: (newSystemSource: String?) -> Unit
+    ) {
+        val items = mutableListOf(
+            "从剪贴板粘贴坐标（自动识别 经度,纬度 / 纬度,经度）",
+            "当前框内是高德/腾讯坐标 (GCJ-02) → 转为 BD-09",
+            "当前框内是原生 GPS 坐标 (WGS-84) → 转为 BD-09"
+        )
+        if (lastFetchedFix != null) {
+            items += "刚才获取的定位是模拟定位：原样填入（不转换）"
+            items += "刚才获取的定位是高德模拟定位：按 GCJ-02 → BD-09 重算"
         }
-        form.tvCoordHint.visibility = if (hint.isBlank()) View.GONE else View.VISIBLE
-        form.tvCoordHint.text = hint
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle("粘贴与坐标转换（目标：BD-09）")
+            .setItems(items.toTypedArray()) { _, which ->
+                when (which) {
+                    0 -> {
+                        val cm = requireContext().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(requireContext())?.toString().orEmpty()
+                        val pair = CxApi.parseCoordPair(clip)
+                        if (pair == null) {
+                            toast("剪贴板里没识别到经纬度（示例：118.909803,31.895262）")
+                        } else {
+                            form.etLat.setText(pair.first)
+                            form.etLon.setText(pair.second)
+                            form.tilLat.error = null
+                            form.tilLon.error = null
+                            toast("已填入：${pair.first}, ${pair.second}")
+                            onDone(null)
+                        }
+                    }
+                    1 -> convertInputsInPlace(form, Settings.COORD_GCJ02, "高德/腾讯 (GCJ-02)") { onDone(null) }
+                    2 -> convertInputsInPlace(form, Settings.COORD_WGS84, "GPS (WGS-84)") { onDone(null) }
+                    3 -> lastFetchedFix?.let { fix ->
+                        applyLocationFix(form, fix, Settings.COORD_BD09)
+                        onDone(Settings.COORD_BD09)
+                    }
+                    4 -> lastFetchedFix?.let { fix ->
+                        applyLocationFix(form, fix, Settings.COORD_GCJ02)
+                        onDone(Settings.COORD_GCJ02)
+                    }
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
-    private fun saveFavoriteLocation(form: DialogLocationBinding) {
+    private fun convertInputsInPlace(
+        form: DialogLocationBinding,
+        fromSource: String,
+        label: String,
+        onDone: () -> Unit
+    ) {
+        val latText = form.etLat.text?.toString()?.trim().orEmpty()
+        val lonText = form.etLon.text?.toString()?.trim().orEmpty()
+        val converted = CxApi.resolveBd09Location(latText, lonText, fromSource)
+        if (converted == null) {
+            toast("先在框里填入有效经纬度，再转换")
+            return
+        }
+        form.etLat.setText(converted.lat)
+        form.etLon.setText(converted.lon)
+        form.tilLat.error = null
+        form.tilLon.error = null
+        form.tvLocStatus.visibility = View.VISIBLE
+        form.tvLocStatus.text = "已将 $label 换算为 BD-09：${converted.lat}, ${converted.lon}"
+        toast("已换算为 BD-09")
+        onDone()
+    }
+
+    private fun fetchAndFillCurrentLocation(
+        form: DialogLocationBinding,
+        dialog: AlertDialog,
+        systemSource: String,
+        onFilled: (LocationHelper.Fix) -> Unit
+    ): Job = viewLifecycleOwner.lifecycleScope.launch {
+        val ctx = context?.applicationContext ?: return@launch
+        val lm = LocationHelper.manager(ctx)
+        if (lm == null) {
+            form.tvLocStatus.visibility = View.VISIBLE
+            form.tvLocStatus.text = "设备不支持定位服务"
+            toast("设备不支持定位服务")
+            return@launch
+        }
+        if (LocationHelper.isLocationEnabled(ctx) == false) {
+            form.tvLocStatus.visibility = View.VISIBLE
+            form.tvLocStatus.text = "系统定位服务未开启，请先打开「位置信息」开关"
+            MaterialAlertDialogBuilder(requireContext())
+                .setTitle("定位服务未开启")
+                .setMessage("请先在系统设置里打开「位置信息」，或直接手动填写经纬度。")
+                .setPositiveButton("去设置") { _, _ ->
+                    runCatching {
+                        startActivity(Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                    }
+                }
+                .setNegativeButton("手动填写", null)
+                .show()
+            return@launch
+        }
+
+        form.btnFillCurrentLocation.isEnabled = false
+        form.btnFillCurrentLocation.text = "正在获取当前坐标…"
+        form.tvLocStatus.visibility = View.VISIBLE
+        form.tvLocStatus.text = "正在定位，请稍候（最多 12 秒）…"
+
+        try {
+            val fix = withContext(Dispatchers.IO) {
+                runCatching {
+                    LocationHelper.current(
+                        ctx,
+                        timeoutMs = 12_000L,
+                        acceptCachedImmediately = false,
+                        useCache = false
+                    )
+                }.getOrNull()
+            }
+            if (!isAdded || !dialog.isShowing) return@launch
+            if (fix != null) {
+                if (applyLocationFix(form, fix, systemSource)) onFilled(fix)
+                return@launch
+            }
+
+            val cached = withContext(Dispatchers.IO) {
+                runCatching { LocationHelper.bestCached(lm) }.getOrNull()
+            }
+            if (!isAdded || !dialog.isShowing) return@launch
+            if (cached != null) {
+                val preview = LocationHelper.toBd09Fix(cached, systemSource)
+                if (preview != null) {
+                    form.tvLocStatus.text =
+                        "未获取到实时定位；最近缓存（${preview.ageText} · ${preview.provider} · 精度 ${preview.accuracy} 米）：${preview.latText}, ${preview.lonText}"
+                    MaterialAlertDialogBuilder(requireContext())
+                        .setTitle("未获取到实时定位")
+                        .setMessage(
+                            "实时定位超时，但系统保留了一份 ${preview.ageText} 的缓存定位：\n" +
+                                "BD-09：${preview.latText}, ${preview.lonText}（${preview.provider} · 精度 ${preview.accuracy} 米）\n\n" +
+                                "是否将该缓存坐标填入输入框？"
+                        )
+                        .setPositiveButton("填入缓存坐标") { _, _ ->
+                            if (isAdded && dialog.isShowing && applyLocationFix(form, cached, systemSource)) {
+                                onFilled(cached)
+                            }
+                        }
+                        .setNeutralButton("重试") { _, _ ->
+                            if (isAdded && dialog.isShowing) form.btnFillCurrentLocation.performClick()
+                        }
+                        .setNegativeButton("手动填写", null)
+                        .show()
+                    return@launch
+                }
+            }
+
+            form.tvLocStatus.text = "未获取到当前坐标；请到窗边重试、确认定位已开启，或点「测试定位」排查"
+            MaterialAlertDialogBuilder(requireContext())
+                .setTitle("获取当前坐标失败")
+                .setMessage(
+                    "没有获取到可用定位。\n\n" +
+                        "· 请确认系统「位置信息」已打开\n" +
+                        "· 室内信号较弱时可到窗边或室外重试\n" +
+                        "· 也可点击「测试定位」查看各定位源状态，或直接手动填写"
+                )
+                .setPositiveButton("重试") { _, _ ->
+                    if (isAdded && dialog.isShowing) form.btnFillCurrentLocation.performClick()
+                }
+                .setNegativeButton("手动填写", null)
+                .show()
+        } finally {
+            if (isAdded && dialog.isShowing) {
+                form.btnFillCurrentLocation.isEnabled = true
+                form.btnFillCurrentLocation.text = "获取当前坐标并填入"
+            }
+        }
+    }
+
+    private fun applyLocationFix(
+        form: DialogLocationBinding,
+        fix: LocationHelper.Fix,
+        systemSource: String
+    ): Boolean {
+        val bd = LocationHelper.toBd09Fix(fix, systemSource)
+        if (bd == null) {
+            form.tvLocStatus.visibility = View.VISIBLE
+            form.tvLocStatus.text = "获取到的坐标无效（可能是 0,0 / -1,-1 占位值），请重试或手动填写"
+            toast("获取到的坐标无效")
+            return false
+        }
+        form.etLat.setText(bd.latText)
+        form.etLon.setText(bd.lonText)
+        form.tilLat.error = null
+        form.tilLon.error = null
+
+        val src = if (bd.fromCache) "缓存" else "实时"
+        val notes = buildList {
+            if (bd.coarse) add("⚠ 精度较粗（约 ${bd.accuracy} 米），可能超出签到范围")
+            if (fix.stale) add("⚠ 这是 ${bd.ageText} 的定位，请确认是否准确")
+            if (bd.isMock) add("ℹ 检测到模拟定位；若模拟软件注入的不是 ${Settings.coordSourceShortLabel(systemSource)}，可在左下角「粘贴 / 坐标转换」重算")
+        }
+        form.tvLocStatus.visibility = View.VISIBLE
+        form.tvLocStatus.text = buildString {
+            append("已填入 BD-09（$src · ${bd.provider} · 精度 ${bd.accuracy} 米 · ${bd.ageText} · ${bd.note}）")
+            notes.forEach { append('\n').append(it) }
+        }
+        LogStore.add(
+            "[定位] 获取当前坐标并填入：原始 ${LocationHelper.formatCoord(bd.rawLat)},${LocationHelper.formatCoord(bd.rawLon)}" +
+                " → BD-09 ${bd.latText},${bd.lonText}（$src · ${bd.provider} · 精度 ${bd.accuracy}m · ${bd.note}）",
+            true
+        )
+        toast("已填入当前坐标（BD-09）")
+        return true
+    }
+
+    private fun saveFavoriteLocation(form: DialogLocationBinding, onSaved: () -> Unit) {
         val latitude = form.etLat.text?.toString()?.trim().orEmpty()
         val longitude = form.etLon.text?.toString()?.trim().orEmpty()
-        val lat = latitude.toDoubleOrNull()
-        val lon = longitude.toDoubleOrNull()
-        if (latitude.isBlank() || longitude.isBlank() || lat == null || lon == null ||
-            !lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0
-        ) {
-            toast("先填写有效的经纬度，再收藏")
+        if (CxApi.resolveRawLocation(latitude, longitude) == null) {
+            toast("先填写或获取有效的经纬度，再收藏")
             return
         }
         val input = android.widget.EditText(requireContext()).apply {
-            hint = "收藏名称，例如：学校 / 教室"
+            hint = "收藏名称，例如：一教302 / 实验楼"
             setSingleLine(true)
         }
         MaterialAlertDialogBuilder(requireContext())
-            .setTitle("收藏当前坐标")
+            .setTitle("收藏当前坐标（BD-09）")
             .setView(input)
             .setPositiveButton("保存") { _, _ ->
                 val name = input.text?.toString()?.trim().orEmpty()
@@ -727,26 +968,32 @@ class SignFragment : Fragment() {
                     return@setPositiveButton
                 }
                 Settings.favoriteLocations = favorites + Settings.FavoriteLocation(
-                    name, latitude, longitude, Settings.coordSource
+                    name, latitude, longitude, Settings.COORD_BD09
                 )
                 toast("已收藏“$name”")
+                onSaved()
             }
             .setNegativeButton("取消", null)
             .show()
     }
 
-    private fun showFavoriteLocations(form: DialogLocationBinding) {
+    private fun showFavoriteLocations(form: DialogLocationBinding, onPicked: () -> Unit) {
         val favorites = Settings.favoriteLocations.toMutableList()
         if (favorites.isEmpty()) {
             toast("还没有收藏位置")
             return
         }
+        fun labelOf(it: Settings.FavoriteLocation): String =
+            if (it.coordSource == Settings.COORD_GCJ02 || it.coordSource == Settings.COORD_WGS84) {
+                "${it.name} · ${it.latitude}, ${it.longitude}（旧 ${Settings.coordSourceShortLabel(it.coordSource)}，选用时转 BD-09）"
+            } else {
+                "${it.name} · ${it.latitude}, ${it.longitude}"
+            }
+
         val list = android.widget.ListView(requireContext())
         val adapter = android.widget.ArrayAdapter(
             requireContext(), android.R.layout.simple_list_item_1, android.R.id.text1,
-            favorites.map {
-                "${it.name} · ${it.latitude}, ${it.longitude} · ${Settings.coordSourceShortLabel(it.coordSource)}"
-            }
+            favorites.map(::labelOf)
         )
         val dialog = MaterialAlertDialogBuilder(requireContext())
             .setTitle("选择收藏位置（长按可删除）")
@@ -756,13 +1003,19 @@ class SignFragment : Fragment() {
         list.adapter = adapter
         list.setOnItemClickListener { _, _, position, _ ->
             val favorite = favorites.getOrNull(position) ?: return@setOnItemClickListener
-            Settings.coordSource = favorite.coordSource
-            form.etLat.setText(favorite.latitude)
-            form.etLon.setText(favorite.longitude)
+            val converted = if (favorite.coordSource == Settings.COORD_GCJ02 ||
+                favorite.coordSource == Settings.COORD_WGS84
+            ) {
+                CxApi.resolveBd09Location(favorite.latitude, favorite.longitude, favorite.coordSource)
+            } else null
+            form.etLat.setText(converted?.lat ?: favorite.latitude)
+            form.etLon.setText(converted?.lon ?: favorite.longitude)
             form.tilLat.error = null
             form.tilLon.error = null
-            form.btnCoordSource.text = "输入坐标系：${Settings.coordSourceShortLabel()}"
-            renderCoordHint(form)
+            if (converted != null) {
+                toast("已将旧收藏“${favorite.name}”换算为 BD-09 填入")
+            }
+            onPicked()
             dialog.dismiss()
         }
         list.setOnItemLongClickListener { _, _, position, _ ->
@@ -776,9 +1029,7 @@ class SignFragment : Fragment() {
                     if (favorites.isEmpty()) dialog.dismiss()
                     else {
                         adapter.clear()
-                        adapter.addAll(favorites.map {
-                            "${it.name} · ${it.latitude}, ${it.longitude} · ${Settings.coordSourceShortLabel(it.coordSource)}"
-                        })
+                        adapter.addAll(favorites.map(::labelOf))
                     }
                 }
                 .setNegativeButton("取消", null)
@@ -877,16 +1128,16 @@ class SignFragment : Fragment() {
     }
 
     private fun locSummary(): String = when {
-        Settings.useCurrentLocation -> {
-            val src = Settings.coordSourceShortLabel(Settings.systemCoordSource)
-            when (Settings.systemCoordSource) {
-                Settings.COORD_WGS84, Settings.COORD_BD09 ->
-                    "使用当前位置（系统给 $src → 换算到 GCJ-02 提交）"
-                else -> "使用当前位置（系统给 $src，原样提交）"
-            }
+        Settings.useCurrentLocation -> when (Settings.systemCoordSource) {
+            Settings.COORD_WGS84 -> "使用当前位置（实时转 BD-09）"
+            Settings.COORD_GCJ02 -> "使用当前位置（GCJ-02 转 BD-09）"
+            else -> "使用当前位置（BD-09 原样）"
         }
-        Settings.latitude.isNotBlank() && Settings.longitude.isNotBlank() ->
-            "${Settings.latitude}, ${Settings.longitude} · ${Settings.coordSourceShortLabel()}"
+        Settings.latitude.isNotBlank() && Settings.longitude.isNotBlank() -> {
+            val fav = Settings.matchedFavoriteName()
+            if (fav != null) "$fav（${Settings.latitude}, ${Settings.longitude}）"
+            else "固定坐标 · ${Settings.latitude}, ${Settings.longitude}（BD-09）"
+        }
         else -> "未设置"
     }
 

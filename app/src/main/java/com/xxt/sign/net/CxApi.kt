@@ -418,7 +418,12 @@ class CxApi(private val s: CxSession) {
         // 绝不能用 -1,-1 硬发一次，那只是白白用掉一次签到机会。
         val loc = opt.location ?: runCatching { locationOf(detail, aid) }.getOrNull()
         if (loc == null && needAddress) {
-            return SignOutcome.Blocked("拿不到定位，无法签到：请检查位置签到设置和定位权限")
+            val msg = if (com.xxt.sign.core.Settings.useCurrentLocation) {
+                "实时定位失败，无法签到：请到窗边重试、确认定位开关和权限已打开，或在「位置」里改用「固定坐标」"
+            } else {
+                "未设置有效坐标，无法签到：请在「位置」里获取当前坐标并填入或选择收藏位置"
+            }
+            return SignOutcome.Blocked(msg)
         }
 
         var qrEnc: String? = null
@@ -537,21 +542,14 @@ class CxApi(private val s: CxSession) {
     /**
      * 位置签到的坐标。
      *
-     * 实测结论（54 个真实活动）：教师端的 `locationLatitude` / `locationLongitude`
-     * **全部为空**，只有 `locationText` 地址文本。距离由服务端算，客户端只负责报出自己的坐标。
-     *
-     * ## 提交口径：先换算到 GCJ-02，再原样发出
-     *
-     * 学习通按地图坐标（GCJ-02）比对教师标注点，所以客户端只要保证
-     * 「发出去的那两个数字就是地图上的那个点」就够了，不做第二次换算。
+     * 官方学习通 Android App（`LocationUtils` + `CLIENT_USER_LOCATION`）使用百度定位 `bd09ll`，
+     * 所以客户端统一向 `/pptSign/stuSignajax` 提交 **BD-09** 坐标，提交阶段不再做二次换算。
      *
      * 坐标来源按优先级：
-     *  1. 服务端下发的教师坐标 —— 已经是平台坐标，原样用
-     *  2. 打开「使用当前位置」—— 签到时实时取一次定位并换算到 GCJ-02，
-     *     取不到就回退到手填坐标（日志里会写明）
-     *  3. 手填坐标 —— 按 [com.xxt.sign.core.Settings.coordSource] 换算到 GCJ-02
-     *
-     * 都没有有效坐标时返回 null，让上层明确报错（不再发 `-1,-1`）。
+     *  1. 服务端下发的教师坐标（过滤 `0,0` / `-1,-1` 占位值）—— 已经是平台坐标，原样用；
+     *  2. 「使用当前位置」模式 —— 签到时实时取定位并按 `systemCoordSource` 转为 BD-09；
+     *     实时定位失败时**绝不静默回退到旧固定坐标**（避免发错教学楼），直接报错提示重试或切模式；
+     *  3. 「固定坐标」模式 —— 直接原样提交已保存的 BD-09 坐标。
      */
     suspend fun locationOf(detail: JSONObject, aid: String): SignLocation? {
         val info = runCatching { pptActiveInfo(aid) }.getOrNull()
@@ -574,35 +572,36 @@ class CxApi(private val s: CxSession) {
         }
 
         val s = com.xxt.sign.core.Settings
-
         if (s.useCurrentLocation) {
             val fix = runCatching {
-                com.xxt.sign.core.LocationHelper.currentGcjShared(
+                com.xxt.sign.core.LocationHelper.currentBd09Shared(
                     com.xxt.sign.App.ctx,
                     timeoutMs = 15_000L
                 )
             }.getOrNull()
             if (fix != null) {
                 LogStore.add(
-                    "[签到] 位置：提交 ${fix.latText},${fix.lonText}（GCJ-02 · 来源=当前位置 · " +
+                    "[签到] 位置：提交 ${fix.latText},${fix.lonText}（BD-09 · 实时定位 · " +
                         "${fix.provider} 精度${fix.accuracy}m · ${fix.ageText} · ${fix.note}）" +
                         if (address.isNotBlank()) " 地址=$address" else "",
                     true
                 )
                 return SignLocation(address, fix.latText, fix.lonText)
             }
-            LogStore.add("[签到] 位置：没取到当前位置，回退到手填坐标", false)
+            LogStore.add("[签到] 位置：实时定位失败，未回退旧固定坐标（避免提交错误地点）", false)
+            return null
         }
 
-        val manualLoc = resolveGcjLocation(s.latitude, s.longitude, s.coordSource, address)
-        if (manualLoc != null) {
+        val savedLoc = resolveRawLocation(s.latitude, s.longitude, address)
+        if (savedLoc != null) {
+            val favName = s.matchedFavoriteName(savedLoc.lat, savedLoc.lon)
             LogStore.add(
-                "[签到] 位置：提交 ${manualLoc.lat},${manualLoc.lon}（GCJ-02 · 来源=手动填写 · " +
-                    "填写值=${s.latitude},${s.longitude} · 坐标系=${s.coordSourceLabel()}）" +
+                "[签到] 位置：原样提交 ${savedLoc.lat},${savedLoc.lon}（固定坐标 · BD-09" +
+                    (favName?.let { " · $it" } ?: "") + "）" +
                     if (address.isNotBlank()) " 地址=$address" else "",
                 true
             )
-            return manualLoc
+            return savedLoc
         }
         return null
     }
@@ -670,11 +669,50 @@ class CxApi(private val s: CxSession) {
         }
 
         /**
-         * 把手填坐标按声明的坐标系换算到 **GCJ-02** 后提交。
-         *
-         * 不需要换算时**原样保留用户输入的那串数字**（不重新格式化）——
-         * 这样「填什么发什么」是可以用日志一行行对上的；
-         * 只有真的转了坐标系才统一成 6 位小数。
+         * 智能解析粘贴的整串坐标，例如百度/高德拾取器复制的 `118.909803,31.895262`
+         * 或 `31.895262, 118.909803`。返回 `(latText, lonText)`，无法解析返回 null。
+         */
+        fun parseCoordPair(text: String): Pair<String, String>? {
+            val parts = text.trim().split(Regex("[,，\\s]+")).filter { it.isNotBlank() }
+            if (parts.size != 2) return null
+            val a = parts[0].toDoubleOrNull() ?: return null
+            val b = parts[1].toDoubleOrNull() ?: return null
+            if (!a.isFinite() || !b.isFinite()) return null
+            if ((a == 0.0 && b == 0.0) || (a == -1.0 && b == -1.0)) return null
+            // 国内坐标特征：经度 72..138，纬度 3..56，可准确区分「经度,纬度」和「纬度,经度」
+            return when {
+                a in 72.0..138.0 && b in 3.0..56.0 -> parts[1] to parts[0]
+                a in -90.0..90.0 && b in -180.0..180.0 -> parts[0] to parts[1]
+                b in -90.0..90.0 && a in -180.0..180.0 -> parts[1] to parts[0]
+                else -> null
+            }
+        }
+
+        /**
+         * 把输入坐标按声明坐标系换算到 **BD-09（学习通官方 `bd09ll`）**。
+         * 不需要换算时原样保留原始字符串；需要换算时统一保留 6 位小数。
+         */
+        fun resolveBd09Location(
+            latText: String,
+            lonText: String,
+            source: String,
+            address: String = ""
+        ): SignLocation? {
+            val base = resolveRawLocation(latText, lonText, address) ?: return null
+            val lat = base.lat.toDouble()
+            val lon = base.lon.toDouble()
+            val bd = com.xxt.sign.core.GeoCoord.toBd09Target(lat, lon, source)
+            val moved = kotlin.math.abs(bd.lat - lat) > 1e-9 || kotlin.math.abs(bd.lon - lon) > 1e-9
+            if (!moved) return base
+            return SignLocation(
+                address,
+                String.format(java.util.Locale.US, "%.6f", bd.lat),
+                String.format(java.util.Locale.US, "%.6f", bd.lon)
+            )
+        }
+
+        /**
+         * 把手填坐标按声明的坐标系换算到 **GCJ-02** 后提交（保留兼容单测）。
          */
         fun resolveGcjLocation(
             latText: String,

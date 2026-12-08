@@ -87,6 +87,28 @@ object GeoCoord {
         return LatLng(z * sin(theta) + 0.006, z * cos(theta) + 0.0065)
     }
 
+    /** WGS-84 → GCJ-02 → BD-09（百度坐标，学习通官方 App `bd09ll` 口径） */
+    fun wgsToBd09(lat: Double, lon: Double): LatLng {
+        if (outOfChina(lat, lon)) return LatLng(lat, lon)
+        val g = wgsToGcj(lat, lon)
+        return gcjToBd09(g.lat, g.lon)
+    }
+
+    /**
+     * 把输入坐标按声明坐标系换算到 **BD-09（学习通官方 `bd09ll`）**。
+     *
+     * 官方学习通 Android App（`LocationUtils` + `CLIENT_USER_LOCATION` 原生桥）全程使用百度
+     * `bd09ll` 提交给 `/pptSign/stuSignajax`：
+     * - [Settings.COORD_NONE] / [Settings.COORD_BD09]：认为已是 BD-09，原样不动
+     * - [Settings.COORD_GCJ02]：GCJ-02 → BD-09（高德/腾讯地图坐标）
+     * - [Settings.COORD_WGS84]：WGS-84 → GCJ-02 → BD-09（Android 原生系统定位）
+     */
+    fun toBd09Target(lat: Double, lon: Double, source: String): LatLng = when (source) {
+        Settings.COORD_WGS84 -> wgsToBd09(lat, lon)
+        Settings.COORD_GCJ02 -> if (outOfChina(lat, lon)) LatLng(lat, lon) else gcjToBd09(lat, lon)
+        else -> LatLng(lat, lon)
+    }
+
     /**
      * 把「用户输入坐标所用的坐标系」换算成**学习通平台接受的坐标系**。
      *

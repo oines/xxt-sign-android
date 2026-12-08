@@ -131,6 +131,15 @@ object LocationHelper {
     /** 统一用 6 位小数、固定 `.` 小数点，不受系统 Locale 影响 */
     fun formatCoord(value: Double): String = String.format(Locale.US, "%.6f", value)
 
+    /** 过滤非数字、越界以及 (-1,-1) / (0,0) 占位坐标 */
+    fun isValidCoord(lat: Double, lon: Double): Boolean {
+        if (!lat.isFinite() || !lon.isFinite()) return false
+        if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return false
+        if (lat == -1.0 && lon == -1.0) return false
+        if (lat == 0.0 && lon == 0.0) return false
+        return true
+    }
+
     /**
      * 诊断：把「为什么拿不到 provider」一次说清。
      *
@@ -294,6 +303,7 @@ object LocationHelper {
             .mapNotNull { p ->
                 runCatching { lm.getLastKnownLocation(p) }.getOrNull()?.let { p to it }
             }
+            .filter { (_, l) -> isValidCoord(l.latitude, l.longitude) }
             .map { (p, l) -> Fix(l, p, true) }
             .filter { it.ageMs in 0..maxAgeMs }
             // **最新优先，同年龄才比精度**。
@@ -303,21 +313,9 @@ object LocationHelper {
             .firstOrNull()
 
     /**
-     * 取一次定位（和地图 App 一样：上次位置 + 订阅更新）。
+     * 取一次当前位置，供位置签到弹窗「获取当前坐标并填入」使用。
      *
-     * 若已有 30 分钟内的缓存且精度可接受，直接秒回；
-     * 否则订阅 `requestLocationUpdates`，在 `timeoutMs` 窗口内收集、取精度最好的，
-     * 一旦拿到足够准的（≤ [GOOD_ACCURACY_M] 米）就提前返回。
-     *
-     * [useCache] = false 时**不秒回**、也不回退到「很旧的」系统缓存；
-     * 但 2 分钟内刚到过的那份仍会当候选（地图 App 也是这么用的，模拟定位往往就走这条）。
-     */
-    /**
-     * 取一次当前位置，仅供用户主动使用“测试定位”功能查看定位状态。
-     *
-     * 流程：先只订阅 `gps`，够准就立刻返回；室内拿不到再降级订阅其它 provider 兜底
-     * （但会标记 provider 和精度，日志里能看出来）。拿到的坐标恒为 **WGS-84**，
-     * 提交前由 [GeoCoord.gcjToWgs] 的反向逻辑统一转成 GCJ-02。
+     * 并发订阅所有可用 provider，按精度择优；过滤 `(-1,-1)` / `(0,0)` 占位坐标。
      *
      * [useCache] = false 时**不秒回**、也不回退到「很旧的」系统缓存；
      * 但 2 分钟内刚到过的那份仍会当候选（地图 App 也是这么用的，模拟定位往往就走这条）。
@@ -340,7 +338,9 @@ object LocationHelper {
 
         // 1) 各 provider 的「上次位置」：地图 App 打开时先秒回这份，这里只做候选 + 日志
         val lastKnown = enabled.mapNotNull { p ->
-            runCatching { lm.getLastKnownLocation(p) }.getOrNull()?.let { Fix(it, p, true) }
+            runCatching { lm.getLastKnownLocation(p) }.getOrNull()
+                ?.takeIf { isValidCoord(it.latitude, it.longitude) }
+                ?.let { Fix(it, p, true) }
         }
         lastKnown.forEach {
             LogStore.add(
@@ -388,6 +388,13 @@ object LocationHelper {
                 if (listeners.containsKey(p)) return@forEach
                 val listener = object : LocationListener {
                     override fun onLocationChanged(location: Location) {
+                        if (!isValidCoord(location.latitude, location.longitude)) {
+                            LogStore.add(
+                                "[定位] 忽略 $p 占位/非法坐标：${describe(location)}",
+                                false
+                            )
+                            return
+                        }
                         val base = Fix(location, p, false)
                         val f = if (base.ageMs > FRESH_MS) base.copy(fromCache = true) else base
                         LogStore.add(
@@ -427,8 +434,9 @@ object LocationHelper {
         }
 
         // 是否已有一份「够用」的上次位置：有的话就不必等满整个 timeout
+        // useCache=false 时只把 FRESH_MS 内的新鲜缓存算作可用兜底，避免旧缓存把实时等待截断成 4 秒后又被过滤掉
         val usableFallback = (fixes + lastKnown).firstOrNull {
-            it.ageMs in 0..CACHE_MAX_AGE_MS && !it.coarse
+            it.ageMs in 0..CACHE_MAX_AGE_MS && !it.coarse && (useCache || it.ageMs < FRESH_MS)
         }
 
         try {
@@ -507,16 +515,20 @@ object LocationHelper {
     }
 
     /**
-     * 签到时用的一份「已经换算到 GCJ-02」的定位结果。
-     *
-     * 经纬度、精度、来源、坐标系处理方式都留着，日志和界面都要用。
+     * 已换算为学习通官方坐标系 **BD-09（`bd09ll`）** 的定位结果。
+     * 同时保留系统原始坐标，供弹窗内切换模拟定位来源时无损重算。
      */
-    data class GcjFix(
+    data class Bd09Fix(
         val lat: Double,
         val lon: Double,
+        val rawLat: Double,
+        val rawLon: Double,
         val accuracy: Int,
         val provider: String,
         val ageText: String,
+        val fromCache: Boolean,
+        val isMock: Boolean,
+        val source: String,
         val note: String
     ) {
         val latText: String get() = formatCoord(lat)
@@ -524,103 +536,92 @@ object LocationHelper {
         val coarse: Boolean get() = accuracy > COARSE_ACCURACY_M
     }
 
-    /**
-     * 取一次「当前位置」并换算到 GCJ-02（位置签到专用）。
-     *
-     * 位置签到要的是「人此刻在哪」，所以**不秒回缓存、不拿很旧的坐标**：
-     * `acceptCachedImmediately = false`、`useCache = false`，等实时值直到 [timeoutMs]。
-     *
-     * 换算按 [Settings.systemCoordSource]（和手填的 [Settings.coordSource] 分开）：
-     *  - WGS-84（默认）：WGS→GCJ —— 标准 Android 契约，实测四个 provider 都给 WGS-84
-     *  - 原样 / GCJ-02：一个数字都不动（模拟定位注入的就是地图坐标时用这个）
-     *  - BD-09：BD→GCJ
-     */
-    suspend fun currentGcj(ctx: Context, timeoutMs: Long = 15_000L): GcjFix? {
+    /** 把一份 [Fix] 按 [source] 转为 [Bd09Fix]（纯转换逻辑，便于单测） */
+    fun toBd09Fix(fix: Fix, source: String = Settings.systemCoordSource): Bd09Fix? {
+        val rawLat = fix.location.latitude
+        val rawLon = fix.location.longitude
+        if (!isValidCoord(rawLat, rawLon)) return null
+        val out = GeoCoord.toBd09Target(rawLat, rawLon, source)
+        val note = when (source) {
+            Settings.COORD_WGS84 -> "WGS-84 → BD-09"
+            Settings.COORD_GCJ02 -> "GCJ-02 → BD-09"
+            Settings.COORD_BD09 -> "BD-09 原样"
+            else -> "原样不转换"
+        }
+        return Bd09Fix(
+            lat = out.lat,
+            lon = out.lon,
+            rawLat = rawLat,
+            rawLon = rawLon,
+            accuracy = fix.accuracy,
+            provider = fix.provider,
+            ageText = fix.ageText,
+            fromCache = fix.fromCache,
+            isMock = isMock(fix.location),
+            source = source,
+            note = note
+        )
+    }
+
+    /** 取一次实时当前位置并转为 BD-09（用于「使用当前位置」模式） */
+    suspend fun currentBd09(
+        ctx: Context,
+        source: String = Settings.systemCoordSource,
+        timeoutMs: Long = 15_000L
+    ): Bd09Fix? {
         val fix = current(
             ctx,
             timeoutMs = timeoutMs,
             acceptCachedImmediately = false,
             useCache = false
         ) ?: return null
-
-        val loc = fix.location
-        val lat = loc.latitude
-        val lon = loc.longitude
-        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
-            LogStore.add("[定位] 取到的坐标非法：$lat,$lon", false)
+        val converted = toBd09Fix(fix, source) ?: run {
+            LogStore.add("[定位] 取到的坐标无效，已丢弃", false)
             return null
-        }
-        // 部分模拟定位会灌 (-1,-1) 占位，发上去等于没定位
-        if (lat == -1.0 && lon == -1.0) {
-            LogStore.add("[定位] 取到的是 (-1,-1) 占位坐标，已丢弃", false)
-            return null
-        }
-
-        val declared = Settings.systemCoordSource
-        val out = when (declared) {
-            Settings.COORD_WGS84 -> GeoCoord.wgsToGcj(lat, lon)
-            Settings.COORD_BD09 -> GeoCoord.bd09ToGcj(lat, lon)
-            // 原样 / GCJ-02：直接发系统给的那两个数字
-            else -> GeoCoord.LatLng(lat, lon)
-        }
-        val note = when (declared) {
-            Settings.COORD_WGS84 -> "系统值按 WGS-84 换算"
-            Settings.COORD_BD09 -> "系统值按 BD-09 换算"
-            Settings.COORD_GCJ02 -> "系统值视为 GCJ-02，原样提交"
-            else -> "系统值原样提交"
         }
         LogStore.add(
-            "[定位] 当前位置：${fix.provider} ${describe(loc)} 精度${fix.accuracy}m ${fix.ageText}" +
-                " → GCJ-02 ${formatCoord(out.lat)},${formatCoord(out.lon)}（$note）",
+            "[定位] 实时当前位置：${converted.provider} ${formatCoord(converted.rawLat)},${formatCoord(converted.rawLon)} " +
+                "精度${converted.accuracy}m ${converted.ageText} → BD-09 ${converted.latText},${converted.lonText}（${converted.note}）",
             true
         )
-        return GcjFix(
-            lat = out.lat,
-            lon = out.lon,
-            accuracy = fix.accuracy,
-            provider = fix.provider,
-            ageText = fix.ageText,
-            note = note
-        )
+        return converted
     }
 
-    private val gcjCacheLock = Mutex()
+    private val bd09CacheLock = Mutex()
 
     @Volatile
-    private var gcjCached: Pair<Long, GcjFix>? = null
+    private var bd09Cached: Pair<Long, Bd09Fix>? = null
 
-    /** 缓存是按哪个「系统定位坐标系」算出来的；改设置后必须失效，否则会继续用旧口径 */
     @Volatile
-    private var gcjCachedSource: String = ""
+    private var bd09CachedSource: String = ""
+
+    /** 修改系统定位来源设置后立即清掉 90 秒单飞缓存 */
+    fun invalidateBd09Cache() {
+        bd09Cached = null
+        bd09CachedSource = ""
+    }
 
     /**
-     * 带 90 秒复用的 [currentGcj]（位置签到实际走这个）。
-     *
-     * 一个活动要签多个账号时，`SignPlanner.execute` 是**并发**发起的，
-     * 每个账号都会走到位置这一步。不去重的话会同时开 N 个定位订阅、
-     * 各等十几秒，还可能拿到几个不同的坐标。这里用一把锁做单飞 +
-     * 90 秒内复用同一份结果（人不会在 90 秒里换一栋楼）。
-     *
-     * 复用的前提是**坐标系设置没变**：改了 [Settings.systemCoordSource] 就重新取。
+     * 带 90 秒并发单飞复用的 [currentBd09]（多账号并发签同一个位置活动时只定位一次）。
      */
-    suspend fun currentGcjShared(
+    suspend fun currentBd09Shared(
         ctx: Context,
         maxAgeMs: Long = 90_000L,
         timeoutMs: Long = 15_000L
-    ): GcjFix? {
+    ): Bd09Fix? {
         val declared = Settings.systemCoordSource
-        gcjCached?.let { (at, fix) ->
-            if (gcjCachedSource == declared && System.currentTimeMillis() - at <= maxAgeMs) return fix
+        bd09Cached?.let { (at, fix) ->
+            if (bd09CachedSource == declared && System.currentTimeMillis() - at <= maxAgeMs) return fix
         }
-        return gcjCacheLock.withLock {
-            gcjCached?.let { (at, fix) ->
-                if (gcjCachedSource == declared && System.currentTimeMillis() - at <= maxAgeMs) {
+        return bd09CacheLock.withLock {
+            bd09Cached?.let { (at, fix) ->
+                if (bd09CachedSource == declared && System.currentTimeMillis() - at <= maxAgeMs) {
                     return@withLock fix
                 }
             }
-            val fix = currentGcj(ctx, timeoutMs) ?: return@withLock null
-            gcjCached = System.currentTimeMillis() to fix
-            gcjCachedSource = declared
+            val fix = currentBd09(ctx, declared, timeoutMs) ?: return@withLock null
+            bd09Cached = System.currentTimeMillis() to fix
+            bd09CachedSource = declared
             fix
         }
     }

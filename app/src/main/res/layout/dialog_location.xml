@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
@@ -11,148 +12,217 @@
         android:orientation="vertical"
         android:padding="20dp">
 
-    <TextView
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:lineSpacingExtra="2dp"
-        android:text="位置签到提交前会统一换算到 GCJ-02（地图坐标），然后原样发出。开启「使用当前位置」就在签到时实时取定位；关掉就用下面手填的坐标。"
-        android:textSize="13sp" />
+        <!-- 两模式明确切换：固定坐标 vs 使用当前位置 -->
+        <com.google.android.material.button.MaterialButtonToggleGroup
+            android:id="@+id/toggleLocationMode"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            app:selectionRequired="true"
+            app:singleSelection="true">
 
-    <!-- 位置来源：实时定位 or 手填 -->
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
-        android:gravity="center_vertical"
-        android:orientation="horizontal">
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnModeFixed"
+                style="?attr/materialButtonOutlinedStyle"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:minHeight="44dp"
+                android:text="固定坐标" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnModeRealtime"
+                style="?attr/materialButtonOutlinedStyle"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:minHeight="44dp"
+                android:text="使用当前位置" />
+        </com.google.android.material.button.MaterialButtonToggleGroup>
+
+        <!-- 模式 1：固定坐标（BD-09 原样提交，内置获取当前坐标并填入 + 收藏 + 粘贴/转换） -->
+        <LinearLayout
+            android:id="@+id/groupFixed"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:lineSpacingExtra="2dp"
+                android:text="固定坐标模式：输入框与收藏均为学习通使用的百度坐标（BD-09），签到时原样提交，不做二次换算。"
+                android:textColor="@color/muted"
+                android:textSize="12sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="horizontal">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnPickFavorite"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:minHeight="44dp"
+                    android:text="选择收藏位置" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnSaveFavorite"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:minHeight="44dp"
+                    android:text="收藏当前坐标" />
+            </LinearLayout>
+
+            <com.google.android.material.textfield.TextInputLayout
+                android:id="@+id/tilLat"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:hint="纬度 latitude（BD-09，例如 31.895262）">
+
+                <com.google.android.material.textfield.TextInputEditText
+                    android:id="@+id/etLat"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:inputType="numberDecimal|numberSigned"
+                    android:maxLines="1" />
+            </com.google.android.material.textfield.TextInputLayout>
+
+            <com.google.android.material.textfield.TextInputLayout
+                android:id="@+id/tilLon"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:hint="经度 longitude（BD-09，例如 118.909803）">
+
+                <com.google.android.material.textfield.TextInputEditText
+                    android:id="@+id/etLon"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:inputType="numberDecimal|numberSigned"
+                    android:maxLines="1" />
+            </com.google.android.material.textfield.TextInputLayout>
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnFillCurrentLocation"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:minHeight="48dp"
+                android:text="获取当前坐标并填入" />
+
+            <!-- 获取当前坐标的进度与结果提示 -->
+            <TextView
+                android:id="@+id/tvLocStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:lineSpacingExtra="2dp"
+                android:textColor="@color/muted"
+                android:textSize="12sp"
+                android:visibility="gone"
+                tools:text="已获取并转为 BD-09 填入（实时 · fused · 精度 18 米 · 刚刚）"
+                tools:visibility="visible" />
+
+            <!-- 最终提交预览：所见即所发 -->
+            <TextView
+                android:id="@+id/tvSubmitPreview"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:lineSpacingExtra="2dp"
+                android:textColor="@color/muted"
+                android:textSize="12sp"
+                android:visibility="gone"
+                tools:text="将原样提交：31.895262, 118.909803（BD-09）"
+                tools:visibility="visible" />
+        </LinearLayout>
+
+        <!-- 模式 2：使用当前位置（签到时自动实时定位并换算为 BD-09 提交） -->
+        <LinearLayout
+            android:id="@+id/groupRealtime"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:lineSpacingExtra="2dp"
+                android:text="使用当前位置模式：每次位置签到时自动获取实时定位（最多等 15 秒），并换算为百度坐标（BD-09）提交，适合走班上课与秒弹一键签到。\n\n若室内实时定位失败会直接提示，不会误用旧的固定坐标。"
+                android:textSize="13sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnSystemCoordSource"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:minHeight="48dp"
+                android:text="定位源坐标系：WGS-84"
+                android:textSize="14sp" />
+
+            <TextView
+                android:id="@+id/tvRealtimeHint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:lineSpacingExtra="2dp"
+                android:text="系统定位（WGS-84）→ 自动换算为 BD-09 提交"
+                android:textColor="@color/muted"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <!-- 底部辅助行：粘贴/转换 + 定位诊断 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnPasteOrConvert"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="粘贴 / 坐标转换" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="0dp"
+                android:layout_weight="1" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnTestLocation"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="测试定位" />
+        </LinearLayout>
+
+        <!-- 定位自检结果：每次测试都把各 provider 的状态、权限、原始坐标列出来 -->
         <TextView
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:text="使用当前位置"
-            android:textSize="15sp"
-            android:textStyle="bold" />
-        <com.google.android.material.materialswitch.MaterialSwitch
-            android:id="@+id/swUseCurrent"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content" />
-    </LinearLayout>
-
-    <TextView
-        android:id="@+id/tvUseCurrentHint"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="2dp"
-        android:lineSpacingExtra="2dp"
-        android:text="开启后：签到时等实时定位（最多 15 秒）；坐标按下方的「坐标系」处理 —— 原样=系统给什么发什么（模拟定位一般选这个），只有 WGS-84 / BD-09 才换算。手填坐标只作兜底。"
-        android:textColor="@color/muted"
-        android:textSize="12sp" />
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:orientation="horizontal">
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnPickFavorite"
-            style="@style/Widget.Material3.Button.OutlinedButton"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:minHeight="44dp"
-            android:text="选择收藏位置" />
-        <com.google.android.material.button.MaterialButton
-            android:id="@+id/btnSaveFavorite"
-            style="@style/Widget.Material3.Button.OutlinedButton"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
-            android:layout_weight="1"
-            android:minHeight="44dp"
-            android:text="收藏当前坐标" />
-    </LinearLayout>
-
-    <View
-        android:layout_width="match_parent"
-        android:layout_height="1dp"
-        android:layout_marginTop="10dp"
-        android:layout_marginBottom="4dp"
-        android:background="#22000000" />
-
-    <com.google.android.material.textfield.TextInputLayout
-        android:id="@+id/tilLat"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
-        android:hint="纬度 latitude，例如 30.123456">
-
-        <com.google.android.material.textfield.TextInputEditText
-            android:id="@+id/etLat"
+            android:id="@+id/tvLocTest"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:inputType="numberDecimal|numberSigned"
-            android:maxLines="1" />
-    </com.google.android.material.textfield.TextInputLayout>
-
-    <com.google.android.material.textfield.TextInputLayout
-        android:id="@+id/tilLon"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:hint="经度 longitude，例如 120.123456">
-
-        <com.google.android.material.textfield.TextInputEditText
-            android:id="@+id/etLon"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:inputType="numberDecimal|numberSigned"
-            android:maxLines="1" />
-    </com.google.android.material.textfield.TextInputLayout>
-
-    <!-- 手填坐标的坐标系类型：「我填的这串数字是什么坐标系」 -->
-    <com.google.android.material.button.MaterialButton
-        android:id="@+id/btnCoordSource"
-        style="@style/Widget.Material3.Button.OutlinedButton"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
-        android:minHeight="48dp"
-        android:text="输入坐标系：原样"
-        android:textSize="14sp" />
-
-    <!-- 换算结果：让用户能拿地图一对，确认发出去的就是他要的那个点 -->
-    <TextView
-        android:id="@+id/tvCoordHint"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:lineSpacingExtra="2dp"
-        android:textColor="@color/muted"
-        android:textSize="12sp"
-        android:visibility="gone"
-        tools:text="将提交：31.889088, 118.902002（GCJ-02，已是地图坐标）"
-        tools:visibility="visible" />
-
-    <com.google.android.material.button.MaterialButton
-        android:id="@+id/btnTestLocation"
-        style="@style/Widget.Material3.Button.TextButton"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="end"
-        android:layout_marginTop="4dp"
-        android:text="测试定位" />
-
-    <!-- 定位自检结果：每次测试都把各 provider 的状态、权限、原始坐标列出来 -->
-    <TextView
-        android:id="@+id/tvLocTest"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:lineSpacingExtra="2dp"
-        android:textIsSelectable="true"
-        android:textSize="12sp"
-        android:visibility="gone"
-        tools:text="诊断：FINE=true COARSE=true | 系统定位开关=true\n…"
-        tools:visibility="visible" />
+            android:layout_marginTop="4dp"
+            android:lineSpacingExtra="2dp"
+            android:textIsSelectable="true"
+            android:textSize="12sp"
+            android:visibility="gone"
+            tools:text="诊断：FINE=true COARSE=true | 系统定位开关=true\n…"
+            tools:visibility="visible" />
     </LinearLayout>
 </ScrollView>

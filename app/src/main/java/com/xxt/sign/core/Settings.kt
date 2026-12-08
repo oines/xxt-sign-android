@@ -70,7 +70,7 @@ object Settings {
         val name: String,
         val latitude: String,
         val longitude: String,
-        val coordSource: String
+        val coordSource: String = COORD_BD09
     )
 
     var favoriteLocations: List<FavoriteLocation>
@@ -82,7 +82,7 @@ object Settings {
                 val lat = item.optString("lat").trim()
                 val lon = item.optString("lon").trim()
                 if (name.isBlank() || lat.isBlank() || lon.isBlank()) null
-                else FavoriteLocation(name, lat, lon, item.optString("coordSource", COORD_GCJ02))
+                else FavoriteLocation(name, lat, lon, item.optString("coordSource", COORD_BD09))
             }
         }.getOrDefault(emptyList())
         set(value) {
@@ -97,6 +97,16 @@ object Settings {
             }
             sp.edit().putString("favoriteLocations", array.toString()).apply()
         }
+
+    /** 若当前保存的固定坐标匹配某个收藏地点，返回其名称供签到页卡片展示 */
+    fun matchedFavoriteName(lat: String = latitude, lon: String = longitude): String? {
+        val cleanLat = lat.trim()
+        val cleanLon = lon.trim()
+        if (cleanLat.isBlank() || cleanLon.isBlank()) return null
+        return favoriteLocations.firstOrNull {
+            it.latitude.trim() == cleanLat && it.longitude.trim() == cleanLon
+        }?.name
+    }
 
     /**
      * 「立即签到」要处理的账号（多选）。
@@ -132,34 +142,29 @@ object Settings {
         set(v) = sp.edit().putString("signCode", v).apply()
 
     /**
-     * 你填进去的那串数字（或系统给的定位）**是什么坐标系**。
-     *
-     * ## 现在的口径：统一换算到 GCJ-02，然后原样提交
-     *
-     * 学习通按「地图坐标」（GCJ-02）比对教师标注点，所以提交前统一换算到 GCJ-02：
-     *
-     * - [COORD_NONE] / [COORD_GCJ02]：认为已经是 GCJ-02，一个数字都不动
-     * - [COORD_WGS84]：WGS→GCJ（真 GPS / 模拟定位注入 WGS 时选这个）
-     * - [COORD_BD09]：BD→GCJ
-     *
-     * 换算只做一次。已经选对坐标系时，发出去的值和你填的**完全一致**。
-     * 猜错就是偏移 531 米 —— 真机事故「实际差 100 米，学习通却提示超出 1015 米」正是这么来的。
-     *
-     * 「使用当前位置」也走同一条规则：见 [useCurrentLocation]。
+     * 固定坐标模式统一按 **BD-09 原样提交**，保留该属性仅兼容历史读取与单测。
      */
     var coordSource: String
-        get() = sp.getString("coordSource", COORD_NONE) ?: COORD_NONE
+        get() = sp.getString("coordSource", COORD_BD09) ?: COORD_BD09
         set(v) = sp.edit().putString("coordSource", v).apply()
+
+    /** 系统定位来源坐标系的可读说明（最终统一转成 BD-09 提交给学习通） */
+    fun systemCoordLabel(v: String = systemCoordSource): String = when (v) {
+        COORD_WGS84 -> "WGS-84（系统 GPS，自动转 BD-09）"
+        COORD_GCJ02 -> "GCJ-02（高德/腾讯，自动转 BD-09）"
+        COORD_BD09 -> "BD-09（百度坐标，原样使用）"
+        else -> "原样（不做转换）"
+    }
 
     /** 坐标系的可读名字，给设置页和日志用 */
     fun coordSourceLabel(v: String = coordSource): String = when (v) {
-        COORD_WGS84 -> "WGS-84（GPS 原始，提交前转 GCJ-02）"
-        COORD_GCJ02 -> "GCJ-02（地图/高德，直接使用）"
-        COORD_BD09 -> "BD-09（百度，提交前转 GCJ-02）"
-        else -> "原样（认为已是 GCJ-02）"
+        COORD_WGS84 -> "WGS-84（GPS 原始，转 BD-09）"
+        COORD_GCJ02 -> "GCJ-02（高德/腾讯，转 BD-09）"
+        COORD_BD09 -> "BD-09（百度坐标，原样提交）"
+        else -> "原样（BD-09 直接提交）"
     }
 
-    /** Compact label for the location dialog; the picker title contains the full explanation. */
+    /** Compact label for dialogs and headers. */
     fun coordSourceShortLabel(v: String = coordSource): String = when (v) {
         COORD_WGS84 -> "WGS-84"
         COORD_GCJ02 -> "GCJ-02"
@@ -168,31 +173,17 @@ object Settings {
     }
 
     /**
-     * 位置签到：签到时**实时获取当前位置**，不再用下面手填的经纬度。
-     *
-     * 系统给的值按 [systemCoordSource] 处理（**不是** [coordSource]，两者分开）：
-     * - [COORD_WGS84]（默认）：WGS→GCJ-02 再发 —— 标准 Android 契约，真机四个 provider 都是 WGS-84
-     * - [COORD_NONE]（原样）/ [COORD_GCJ02]：一个数字都不动（模拟定位注入的就是地图坐标时用这个）
-     * - [COORD_BD09]：BD→GCJ-02 再发
-     *
-     * 取不到实时定位时会回退到手填坐标（[latitude] / [longitude]，按 [coordSource] 处理），
-     * 并在日志里写明。
+     * 位置签到模式：
+     * - `false`（默认）：固定坐标模式 —— 使用弹窗里保存的 BD-09 坐标原样提交（支持「获取当前坐标并填入」与收藏）；
+     * - `true`：使用当前位置模式 —— 每次位置签到实时取系统定位并按 [systemCoordSource] 转成 BD-09 提交。
      */
     var useCurrentLocation: Boolean
         get() = sp.getBoolean("useCurrentLocation", false)
         set(v) = sp.edit().putBoolean("useCurrentLocation", v).apply()
 
     /**
-     * **系统定位**给出来的坐标是什么坐标系（和手填的 [coordSource] 分开管）。
-     *
-     * 为什么必须分开：同一个人常常「手填地图上抄的 GCJ-02」+「系统定位给 WGS-84」，
-     * 一个全局开关没法同时表达两件事。
-     *
-     * 默认 [COORD_WGS84]：标准 Android 契约就是 `gps`/`fused`/`network` 都返回 WGS-84
-     * （真机实测四个 provider 全是 WGS-84），提交前转一次 GCJ-02 正好是平台要的值。
-     *
-     * 如果用的是「地图取点后原样注入」的模拟定位，系统里已经是 GCJ-02，
-     * 就把它改成 [COORD_GCJ02] 或 [COORD_NONE]（两者都是不转换）。
+     * 系统定位（实时定位与「获取当前坐标并填入」）返回的坐标系。
+     * Android 原生定位默认为 [COORD_WGS84]，获取后自动转为学习通接受的 BD-09。
      */
     var systemCoordSource: String
         get() = sp.getString("systemCoordSource", COORD_WGS84) ?: COORD_WGS84
