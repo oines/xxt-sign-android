@@ -185,6 +185,17 @@ object Settings {
         set(v) = sp.edit().putBoolean("imPushEnabled", v).apply()
 
     /**
+     * 签到抓包落盘（默认关）。
+     *
+     * 打开后 CxApi 会把 signDetail / preSign / stuSignajax 等请求的 URL、表单、状态码和响应体
+     * 写到 `getExternalFilesDir("sign_trace")`，方便 adb 直读排查「签到环境异常」。
+     * Cookie / Authorization 不落盘，姓名 / 学号 / 设备码 / 地址会打码。
+     */
+    var signTraceEnabled: Boolean
+        get() = sp.getBoolean("signTraceEnabled", false)
+        set(v) = sp.edit().putBoolean("signTraceEnabled", v).apply()
+
+    /**
      * 一次性清理历史配置。
      *
      * 旧版本只有「坐标纠偏 开/关」这一个布尔开关，且默认开 —— 正是它造成了双重偏移。

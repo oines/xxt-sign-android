@@ -51,7 +51,15 @@ class SignTraceTest {
                 "Authorization" to "secret_auth_value"
             ),
             cookieNames = listOf("vc3", "fid", "vc3"),
-            form = linkedMapOf("activeId" to "900001", "courseId" to "200001"),
+            form = linkedMapOf(
+                "activeId" to "900001",
+                "courseId" to "200001",
+                "latitude" to "31.895262",
+                "name" to "张三",
+                "uid" to "10086",
+                "deviceCode" to "abcdef0123456789",
+                "location" to "{\"result\":\"success\",\"address\":\"一教302\"}"
+            ),
             code = 200,
             finalUrl = "https://mobilelearn.chaoxing.com/pptSign/stuSignajax?activeId=900001",
             durationMs = 42L,
@@ -75,6 +83,17 @@ class SignTraceTest {
         assertEquals(200, j.getInt("code"))
         assertEquals("签到环境异常，请重新进入签到页", j.getString("body"))
         assertEquals("200001", j.getJSONObject("form").getString("courseId"))
+        // 位置坐标要留着（排查定位问题靠它），个人身份字段全部打码
+        assertEquals("31.895262", j.getJSONObject("form").getString("latitude"))
+        val form = j.getJSONObject("form")
+        assertEquals("***", form.getString("name"))
+        assertEquals("***", form.getString("uid"))
+        assertEquals("***", form.getString("deviceCode"))
+        assertEquals("***", form.getString("location"))
+        assertFalse("姓名不应落盘", raw.contains("张三"))
+        assertFalse("地址不应落盘", raw.contains("一教302"))
+        // 账号显示名也打码
+        assertEquals("测***", j.getString("account"))
         assertEquals("TestUA", j.getJSONObject("headers").getString("User-Agent"))
         assertFalse(j.getJSONObject("headers").has("Cookie"))
         assertFalse(j.getJSONObject("headers").has("Authorization"))
@@ -88,6 +107,30 @@ class SignTraceTest {
         assertEquals(2, setCookieNames.length())
         assertEquals("cx_session", setCookieNames.getString(0))
         assertEquals("route", setCookieNames.getString(1))
+    }
+
+    @Test
+    fun disabledByDefaultWritesNothing() {
+        SignTrace.setEnabled(false)
+        SignTrace.record(
+            step = "stuSignajax",
+            account = "13800001111",
+            aid = "900001",
+            method = "POST",
+            url = "https://mobilelearn.chaoxing.com/pptSign/stuSignajax?activeId=900001",
+            form = linkedMapOf("activeId" to "900001"),
+            code = 200,
+            body = "success"
+        )
+        assertFalse(File(SignTrace.traceFilePath()).exists())
+        SignTrace.setEnabled(true)
+    }
+
+    @Test
+    fun maskAccountKeepsPhoneEndsAndNameInitial() {
+        assertEquals("138****1111", SignTrace.maskAccount("13800001111"))
+        assertEquals("张***", SignTrace.maskAccount("张三"))
+        assertEquals("", SignTrace.maskAccount("  "))
     }
 
     @Test
