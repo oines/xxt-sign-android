@@ -8,6 +8,7 @@ import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.xxt.sign.core.LogStore
+import com.xxt.sign.core.SignTrace
 import com.xxt.sign.databinding.FragmentLogBinding
 import kotlinx.coroutines.launch
 
@@ -25,7 +26,10 @@ class LogFragment : Fragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         b.recycler.layoutManager = LinearLayoutManager(requireContext())
         b.recycler.adapter = adapter
-        b.btnClear.setOnClickListener { LogStore.clear() }
+        b.btnClear.setOnClickListener {
+            LogStore.clear()
+            SignTrace.clear()
+        }
         viewLifecycleOwner.lifecycleScope.launch {
             LogStore.items.collect { adapter.submit(it) }
         }

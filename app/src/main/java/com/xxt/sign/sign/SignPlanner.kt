@@ -236,13 +236,12 @@ object SignPlanner {
                     }
                     val api = CxApi(s)
 
-                    // 用本账号的会话重新拉一次活动详情：可能带上"我是否已签"等账号相关状态
-                    val act = runCatching { SignEngine.activityByAid(api, target.aid) }
+                    // 用本账号的会话重新拉一次活动详情：可能带上"我是否已签"等账号相关状态；
+                    // 传入检测阶段已拿到的 Course 兜底，避免 signDetail 返回空 courseId / 无课程名把信息冲掉
+                    val detectedCourse = Course(target.courseId, target.classId, target.courseName)
+                    val act = runCatching { SignEngine.activityByAid(api, target.aid, detectedCourse) }
                         .getOrElse {
-                            // 拉不到就用检测阶段的详情，至少 courseId/classId 是对的
-                            SignEngine.ActiveActivity(
-                                target.detail, Course(target.courseId, target.classId), JSONObject()
-                            )
+                            SignEngine.ActiveActivity(target.detail, detectedCourse, JSONObject())
                         }
 
                     val opt = SignOptions(

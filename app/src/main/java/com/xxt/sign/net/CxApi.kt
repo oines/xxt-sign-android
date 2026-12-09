@@ -1,12 +1,14 @@
 package com.xxt.sign.net
 
+import com.xxt.sign.core.LogStore
+import com.xxt.sign.core.SignTrace
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
-import com.xxt.sign.core.LogStore
 
 data class Course(val courseId: String, val classId: String, val name: String = "")
 
@@ -183,7 +185,8 @@ class CxApi(private val s: CxSession) {
 
     /** 活动详情：含 signCode / enc / code / ifRefreshEwm / 经纬度 等 */
     suspend fun signDetail(aid: String): JSONObject = withContext(Dispatchers.IO) {
-        val j = JSONObject(c.get("https://mobilelearn.chaoxing.com/newsign/signDetail?activePrimaryId=$aid&type=1").body)
+        val url = "https://mobilelearn.chaoxing.com/newsign/signDetail?activePrimaryId=$aid&type=1"
+        val j = JSONObject(tracedGet("signDetail", aid, url).body)
         j.optJSONObject("data") ?: j
     }
 
@@ -203,7 +206,8 @@ class CxApi(private val s: CxSession) {
                 return@withContext cached.second
             }
         }
-        val body = c.get("https://mobilelearn.chaoxing.com/v2/apis/active/getPPTActiveInfo?activeId=$aid").body
+        val url = "https://mobilelearn.chaoxing.com/v2/apis/active/getPPTActiveInfo?activeId=$aid"
+        val body = tracedGet("getPPTActiveInfo", aid, url).body
         val j = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
         val data = j.optJSONObject("data") ?: j
         synchronized(infoLock) {
@@ -221,7 +225,8 @@ class CxApi(private val s: CxSession) {
      */
     suspend fun refreshQRCode(aid: String): String? = withContext(Dispatchers.IO) {
         runCatching {
-            val body = c.get("https://mobilelearn.chaoxing.com/v2/apis/sign/refreshQRCode?activeId=$aid").body
+            val url = "https://mobilelearn.chaoxing.com/v2/apis/sign/refreshQRCode?activeId=$aid"
+            val body = tracedGet("refreshQRCode", aid, url).body
             val j = JSONObject(body)
             val ok = j.optBoolean("result") || j.optInt("result", 0) == 1
             if (!ok) {
@@ -236,6 +241,110 @@ class CxApi(private val s: CxSession) {
         }.getOrNull()
     }
 
+    // -------------------------------------------------------------- 抓包落盘辅助
+
+    private fun cookieNamesFor(url: String): List<String> = runCatching {
+        val httpUrl = url.toHttpUrlOrNull() ?: return@runCatching emptyList()
+        s.jar.loadForRequest(httpUrl).map { it.name }.distinct().sorted()
+    }.getOrDefault(emptyList())
+
+    private fun tracedGet(
+        step: String,
+        aid: String,
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        saveHtml: Boolean = false
+    ): Resp {
+        val startedAt = System.currentTimeMillis()
+        val sentHeaders = LinkedHashMap<String, String>().apply {
+            put("User-Agent", s.userAgent)
+            putAll(headers)
+        }
+        val cookieNames = cookieNamesFor(url)
+        return try {
+            val r = c.get(url, headers)
+            val statusContent = if (saveHtml) extractStatusContent(r.body) else null
+            SignTrace.record(
+                step = step,
+                account = s.account.display,
+                aid = aid,
+                method = "GET",
+                url = url,
+                headers = sentHeaders,
+                cookieNames = cookieNames,
+                code = r.code,
+                finalUrl = r.finalUrl,
+                durationMs = System.currentTimeMillis() - startedAt,
+                responseHeaders = r.headers,
+                body = r.body,
+                saveHtml = saveHtml,
+                statusContent = statusContent
+            )
+            r
+        } catch (e: Exception) {
+            SignTrace.record(
+                step = step,
+                account = s.account.display,
+                aid = aid,
+                method = "GET",
+                url = url,
+                headers = sentHeaders,
+                cookieNames = cookieNames,
+                durationMs = System.currentTimeMillis() - startedAt,
+                error = "${e.javaClass.simpleName}: ${e.message}"
+            )
+            throw e
+        }
+    }
+
+    private fun tracedPostForm(
+        step: String,
+        aid: String,
+        url: String,
+        form: Map<String, String>,
+        headers: Map<String, String> = emptyMap()
+    ): Resp {
+        val startedAt = System.currentTimeMillis()
+        val sentHeaders = LinkedHashMap<String, String>().apply {
+            put("User-Agent", s.userAgent)
+            putAll(headers)
+        }
+        val cookieNames = cookieNamesFor(url)
+        return try {
+            val r = c.postForm(url, form, headers)
+            SignTrace.record(
+                step = step,
+                account = s.account.display,
+                aid = aid,
+                method = "POST",
+                url = url,
+                headers = sentHeaders,
+                cookieNames = cookieNames,
+                form = form,
+                code = r.code,
+                finalUrl = r.finalUrl,
+                durationMs = System.currentTimeMillis() - startedAt,
+                responseHeaders = r.headers,
+                body = r.body
+            )
+            r
+        } catch (e: Exception) {
+            SignTrace.record(
+                step = step,
+                account = s.account.display,
+                aid = aid,
+                method = "POST",
+                url = url,
+                headers = sentHeaders,
+                cookieNames = cookieNames,
+                form = form,
+                durationMs = System.currentTimeMillis() - startedAt,
+                error = "${e.javaClass.simpleName}: ${e.message}"
+            )
+            throw e
+        }
+    }
+
     // -------------------------------------------------------------- 预签到
 
     /**
@@ -248,33 +357,25 @@ class CxApi(private val s: CxSession) {
      * 当成成功会一路拖到提交阶段才失败，最后只报一句「签到无响应」。
      */
     private suspend fun preSign(
+        url: String,
+        aid: String,
         courseId: String,
-        classId: String,
-        detail: JSONObject,
-        rcode: String?,
-        appType: Int
+        classId: String
     ): String? =
         withContext(Dispatchers.IO) {
-            val aid = detail.optString("id").ifBlank { detail.optString("activePrimaryId") }
-            var url = "https://mobilelearn.chaoxing.com/newsign/preSign" +
-                "?courseId=${enc(courseId)}&classId=${enc(classId)}&activePrimaryId=$aid" +
-                "&general=1&sys=1&ls=1&appType=$appType&uid=${s.uid}&isTeacherViewOpen=0"
-
-            // 动态二维码必须带 rcode，格式就是扫码原文：SIGNIN:aid=..&source=15&Code=..&enc=..
-            // 只能来自扫码：signDetail 里没有 code / enc 这两个字段。
-            if (!rcode.isNullOrBlank()) url += "&rcode=" + enc(rcode)
-
-            val r = c.get(url)
+            val r = tracedGet("preSign", aid, url, saveHtml = true)
+            val status = extractStatusContent(r.body)
+            LogStore.add(
+                "[诊断] preSign(${r.code}) aid=$aid courseId=${courseId.ifBlank { "空" }} " +
+                    "classId=${classId.ifBlank { "空" }} html=${r.body.length}B" +
+                    (status?.let { " status=$it" } ?: ""),
+                r.code in 200..299 && status == null
+            )
             if (r.code == 401 || r.code == 403) {
                 throw CxSessionExpiredException("预签到返回 HTTP ${r.code}")
             }
             com.xxt.sign.core.Jitter.betweenRequests()
-
-            Regex("id=\"statuscontent\"[^>]*>(.*?)</", RegexOption.DOT_MATCHES_ALL)
-                .find(r.body)?.groupValues?.getOrNull(1)
-                ?.replace(Regex("<[^>]+>"), "")
-                ?.replace(Regex("\\s"), "")
-                ?.takeIf { it.isNotBlank() }
+            status
         }
 
     /**
@@ -321,21 +422,30 @@ class CxApi(private val s: CxSession) {
      */
     private suspend fun stuSign(
         params: LinkedHashMap<String, String>,
-        extraForm: Map<String, String> = emptyMap()
+        extraForm: Map<String, String> = emptyMap(),
+        referer: String,
+        aid: String
     ): SignOutcome = withContext(Dispatchers.IO) {
         val query = params.entries.joinToString("&") { "${it.key}=${enc(it.value)}" }
         val form = LinkedHashMap<String, String>(params).apply { putAll(extraForm) }
 
         val r = runCatching {
-            c.postForm(
-                "$URL_STUSIGN?$query",
-                form,
-                mapOf(
-                    "Referer" to "$URL_PRESIGN?activePrimaryId=0",
+            tracedPostForm(
+                step = "stuSignajax",
+                aid = aid,
+                url = "$URL_STUSIGN?$query",
+                form = form,
+                headers = mapOf(
+                    "Referer" to referer,
                     "X-Requested-With" to "XMLHttpRequest"
                 )
             )
         }.getOrElse { return@withContext SignOutcome.Failed("请求失败：${it.message}") }
+
+        LogStore.add(
+            "[诊断] stuSignajax(${r.code}) aid=$aid -> '${r.body.trim().take(120)}'",
+            r.code in 200..299
+        )
 
         if (r.code == 401 || r.code == 403) {
             throw CxSessionExpiredException("签到提交返回 HTTP ${r.code}")
@@ -405,7 +515,7 @@ class CxApi(private val s: CxSession) {
         val ifPhoto = detail.intAny("ifPhoto", "ifphoto")
             .takeIf { it != 0 } ?: (info?.intAny("ifphoto", "ifPhoto") ?: 0)
         // ifopenAddress 只在 getPPTActiveInfo 里，且是全小写
-        val needAddress = info?.intAny("ifopenAddress") == 1 || otherId == TYPE_LOCATION
+        val needAddress = requiresLocation(otherId, info, detail)
         // 二维码/手势/签到码/位置由 otherId 明确标识。ifPhoto 在这些活动中
         // 也可能被服务端置位，不能仅凭这个辅助字段覆盖活动类型。
         if (otherId != TYPE_QRCODE && otherId != TYPE_GESTURE && otherId != TYPE_CODE &&
@@ -414,9 +524,15 @@ class CxApi(private val s: CxSession) {
             return SignOutcome.Blocked("此活动要求本人现场拍照；图片代传功能已移除，请本人在学习通完成")
         }
 
-        // 定位：地址校验类活动拿不到坐标就**不提交**（页面也是直接不提交）。
-        // 绝不能用 -1,-1 硬发一次，那只是白白用掉一次签到机会。
-        val loc = opt.location ?: runCatching { locationOf(detail, aid) }.getOrNull()
+        // 仅当活动需要位置校验（或调用方显式指定 opt.location）时才拉定位并附带位置字段：
+        // 1) ifopenAddress=0 的二维码/普通/手势签到不该强传经纬度与空地址 JSON；
+        // 2) 开启「使用当前位置」时若对不需要位置的二维码签到拉 15 秒定位，会直接拖爆 10 秒二维码窗口。
+        // 地址校验类活动拿不到坐标就**不提交**，绝不用 -1,-1 硬发一次浪费机会。
+        val loc = when {
+            opt.location != null -> opt.location
+            needAddress -> runCatching { locationOf(detail, aid) }.getOrNull()
+            else -> null
+        }
         if (loc == null && needAddress) {
             val msg = if (com.xxt.sign.core.Settings.useCurrentLocation) {
                 "实时定位失败，无法签到：请到窗边重试、确认定位开关和权限已打开，或在「位置」里改用「固定坐标」"
@@ -451,10 +567,12 @@ class CxApi(private val s: CxSession) {
             opt.rcode = rcodeWithEnc(opt.rcode, resolvedEnc)
         }
 
+        val preSignUrl = buildPreSignUrl(courseId, classId, aid, s.uid, opt.appType, opt.rcode)
+
         // 动态二维码换了 enc 时，必须先用包含同一 enc 的 rcode 重做预签到；
         // 普通人工验证码重试仍复用原上下文，只有二维码本身过期并刷新时才重新预签。
         if (opt.validate.isNullOrBlank() || qrRefreshed) {
-            val pre = preSign(courseId, classId, detail, opt.rcode, opt.appType)
+            val pre = preSign(preSignUrl, aid, courseId, classId)
             if (!pre.isNullOrBlank()) {
                 return if (SignResponse.isCaptcha(pre)) SignOutcome.NeedCaptcha(pre)
                 else SignOutcome.Failed("预签到失败：$pre")
@@ -490,8 +608,10 @@ class CxApi(private val s: CxSession) {
         params.putAll(extras)
         val locJson = loc?.let { locationJson(it) }
         return stuSign(
-            params,
-            if (locJson != null) mapOf("locationResult" to locJson) else emptyMap()
+            params = params,
+            extraForm = if (locJson != null) mapOf("locationResult" to locJson) else emptyMap(),
+            referer = preSignUrl,
+            aid = aid
         )
     }
 
@@ -502,10 +622,14 @@ class CxApi(private val s: CxSession) {
         validate: String? = null,
         courseId: String? = null
     ): SignOutcome {
+        val aid = detail.optString("id").ifBlank { detail.optString("activePrimaryId") }
+        val resolvedCourseId = courseId?.takeIf { it.isNotBlank() } ?: detail.strAny("courseId")
+        val resolvedClassId = detail.strAny("clazzId", "classId")
         val opt = SignOptions(enc = qrEnc, validate = validate, appType = APP_TYPE_SCAN)
-        val params = submitParams(detail, courseId, "", opt, null)
+        val params = submitParams(detail, resolvedCourseId, "", opt, null)
         params["enc"] = qrEnc
-        return stuSign(params)
+        val referer = buildPreSignUrl(resolvedCourseId, resolvedClassId, aid, s.uid, opt.appType, null)
+        return stuSign(params = params, referer = referer, aid = aid)
     }
 
     /** 签到码预校验的结果 */
@@ -526,10 +650,9 @@ class CxApi(private val s: CxSession) {
      */
     private suspend fun checkSignCode(aid: String, code: String): CodeCheck = withContext(Dispatchers.IO) {
         runCatching {
-            val body = c.get(
-                "https://mobilelearn.chaoxing.com/widget/sign/pcStuSignController/checkSignCode" +
-                    "?activeId=$aid&signCode=${enc(code)}"
-            ).body
+            val url = "https://mobilelearn.chaoxing.com/widget/sign/pcStuSignController/checkSignCode" +
+                "?activeId=$aid&signCode=${enc(code)}"
+            val body = tracedGet("checkSignCode", aid, url).body
             val j = runCatching { JSONObject(body) }.getOrNull() ?: return@runCatching CodeCheck.Ok
             when (j.optInt("result", 0)) {
                 1 -> CodeCheck.Ok
@@ -615,6 +738,34 @@ class CxApi(private val s: CxSession) {
 
         private const val URL_STUSIGN = "https://mobilelearn.chaoxing.com/pptSign/stuSignajax"
         private const val URL_PRESIGN = "https://mobilelearn.chaoxing.com/newsign/preSign"
+
+        internal fun buildPreSignUrl(
+            courseId: String,
+            classId: String,
+            aid: String,
+            uid: String,
+            appType: Int,
+            rcode: String?
+        ): String {
+            var url = "$URL_PRESIGN" +
+                "?courseId=${enc(courseId)}&classId=${enc(classId)}&activePrimaryId=$aid" +
+                "&general=1&sys=1&ls=1&appType=$appType&uid=${enc(uid)}&isTeacherViewOpen=0"
+            if (!rcode.isNullOrBlank()) url += "&rcode=" + enc(rcode)
+            return url
+        }
+
+        internal fun extractStatusContent(html: String): String? =
+            Regex("id=\"statuscontent\"[^>]*>(.*?)</", RegexOption.DOT_MATCHES_ALL)
+                .find(html)?.groupValues?.getOrNull(1)
+                ?.replace(Regex("<[^>]+>"), "")
+                ?.replace(Regex("\\s"), "")
+                ?.takeIf { it.isNotBlank() }
+
+        /** 是否需要获取并附带定位坐标（位置签到，或服务端明确开启 ifopenAddress=1） */
+        internal fun requiresLocation(otherId: Int, info: JSONObject?, detail: JSONObject): Boolean =
+            otherId == TYPE_LOCATION ||
+                info?.intAny("ifopenAddress") == 1 ||
+                (info == null && detail.intAny("ifGetRange") == 1)
 
         /** getPPTActiveInfo 的缓存时长：一次签到内多个环节共用，但不能让 enc / 闸门过期 */
         private const val INFO_TTL_MS = 60_000L

@@ -34,7 +34,7 @@ object QrParser {
                     when (k) {
                         KEY_AID -> aid = v
                         "enc" -> enc = v
-                        "code" -> code = v
+                        "code", "c" -> if (code == null) code = v
                     }
                 })
             }
@@ -44,7 +44,7 @@ object QrParser {
                     when (k) {
                         KEY_AID, "activeid", "activeprimaryid", "id" -> if (aid == null) aid = v
                         "enc" -> enc = v
-                        "code" -> code = v
+                        "code", "c" -> if (code == null) code = v
                     }
                 })
             }

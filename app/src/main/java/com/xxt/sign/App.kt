@@ -13,6 +13,7 @@ class App : Application() {
         ctx = this
         // 日志先初始化：后面所有初始化动作的日志都要能落盘
         com.xxt.sign.core.LogStore.init(this)
+        com.xxt.sign.core.SignTrace.init(this)
         AccountStore.init(this)
         Settings.init(this)
         // 1.10.25 误删过坐标纠偏，升级时复位一次（详见 Settings.migrateCoordShiftOnce）

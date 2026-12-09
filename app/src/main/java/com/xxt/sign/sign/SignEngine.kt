@@ -140,12 +140,36 @@ object SignEngine {
         return found.values.toList()
     }
 
-    /** 按指定 aid 直接构造一个活动（扫码场景） */
-    suspend fun activityByAid(api: CxApi, aid: String): ActiveActivity {
+    /**
+     * 合并活动详情里的课程信息与检测阶段已知的兜底课程。
+     *
+     * 实测 `newsign/signDetail` 常返回 `"courseId": ""` 且不含课程名；
+     * 若直接用它覆盖 Course，会把检测阶段已查到的 courseId / classId / 课程名冲空，
+     * 导致 `preSign` 与 `stuSignajax` 发出空的 `courseId=`，界面标题也退化成「课程」。
+     */
+    internal fun resolveCourse(detail: JSONObject, fallbackCourse: Course? = null): Course {
+        fun clean(raw: String): String = raw.trim().takeUnless { it.isBlank() || it == "null" }.orEmpty()
+        fun cleanId(raw: String): String = clean(raw).takeUnless { it == "0" }.orEmpty()
+        val courseId = cleanId(detail.optString("courseId"))
+            .ifBlank { fallbackCourse?.courseId?.trim().orEmpty() }
+        val classId = cleanId(detail.optString("clazzId"))
+            .ifBlank { cleanId(detail.optString("classId")) }
+            .ifBlank { fallbackCourse?.classId?.trim().orEmpty() }
+        val courseName = fallbackCourse?.name?.trim().orEmpty()
+            .ifBlank { clean(detail.optString("courseName")) }
+        return Course(courseId, classId, courseName)
+    }
+
+    /** 按指定 aid 构造一个活动，保留检测阶段已知的课程信息作为兜底 */
+    suspend fun activityByAid(
+        api: CxApi,
+        aid: String,
+        fallbackCourse: Course? = null
+    ): ActiveActivity {
         val detail = api.signDetail(aid)
         return ActiveActivity(
             detail = detail,
-            course = Course(detail.optString("courseId"), detail.optString("clazzId")),
+            course = resolveCourse(detail, fallbackCourse),
             listItem = JSONObject()
         )
     }
@@ -192,7 +216,9 @@ object SignEngine {
         }
 
         val courseId = act.course.courseId.ifBlank { detail.optString("courseId") }
-        val classId = act.course.classId.ifBlank { detail.optString("clazzId") }
+        val classId = act.course.classId.ifBlank {
+            detail.optString("clazzId").ifBlank { detail.optString("classId") }
+        }
         val opt2 = opt.withValidate(effectiveValidate)
 
         val r = try {
