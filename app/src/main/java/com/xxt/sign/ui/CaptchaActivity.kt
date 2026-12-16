@@ -11,7 +11,13 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
-import com.xxt.sign.R
+import android.os.SystemClock
+import com.xxt.sign.net.Http
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import java.util.concurrent.TimeUnit
 import com.xxt.sign.core.AccountStore
 import com.xxt.sign.databinding.ActivityCaptchaBinding
 import com.xxt.sign.net.CxSession
@@ -34,13 +40,28 @@ class CaptchaActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityCaptchaBinding
 
+    private var generation = 0
+    private var loading: Job? = null
+    private var watchdog: Job? = null
+    private var deadline = 0L
+    private var completed = false
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityCaptchaBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        deadline = intent.getLongExtra(EXTRA_DEADLINE, 0L)
         binding.toolbar.setNavigationOnClickListener { finish() }
+        binding.btnCancel.setOnClickListener { finish() }
+        if (deadline > 0L) {
+            if (expired()) return
+            lifecycleScope.launch {
+                delay((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+                expired()
+            }
+        }
 
         val captchaId = intent.getStringExtra(EXTRA_CAPTCHA_ID).orEmpty()
         val type = intent.getStringExtra(EXTRA_TYPE) ?: TYPE_SLIDE
@@ -57,7 +78,7 @@ class CaptchaActivity : AppCompatActivity() {
         web.settings.useWideViewPort = true
         web.settings.loadWithOverviewMode = true
         web.settings.mediaPlaybackRequiresUserGesture = false
-        web.settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+        web.settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
         web.settings.setSupportMultipleWindows(false)
 
         // 验证码服务也会看会话，把账号 Cookie 注进去更稳
@@ -78,70 +99,119 @@ class CaptchaActivity : AppCompatActivity() {
 
         web.addJavascriptInterface(object {
             @JavascriptInterface
-            fun onVerify(validate: String) {
-                if (validate.isBlank()) return
-                runOnUiThread {
+            fun onReady(id: Int) = onCurrentPage(id) {
+                watchdog?.cancel()
+                binding.toolbar.subtitle = "请完成页面中的验证"
+            }
+
+            @JavascriptInterface
+            fun onRejected(id: Int) = onCurrentPage(id) {
+                binding.toolbar.subtitle = "验证未通过，请重试或重新加载"
+            }
+
+            @JavascriptInterface
+            fun onVerify(id: Int, validate: String) = onCurrentPage(id) {
+                if (validate.isNotBlank()) {
+                    completed = true
                     setResult(RESULT_OK, Intent().putExtra(RESULT_VALIDATE, validate))
                     finish()
                 }
             }
 
             @JavascriptInterface
-            fun onError(msg: String) {
-                runOnUiThread { binding.toolbar.subtitle = "异常：$msg" }
-            }
+            fun onError(id: Int) = onCurrentPage(id) { showLoadFailure() }
         }, "XxtCaptcha")
-
         web.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView?, req: WebResourceRequest?): Boolean = false
+            override fun shouldOverrideUrlLoading(view: WebView?, req: WebResourceRequest?): Boolean =
+                req?.isForMainFrame == true
         }
+        val cfg = JSONObject().put("captchaId", captchaId).put("type", type).put("tip", tip)
+        binding.btnReload.setOnClickListener { reload(cfg) }
+        reload(cfg)
+    }
 
-        // 关键：file:// 页面去请求 captcha.chaoxing.com 会被 CORS 拦死。
-        // 把基准 URL 设成验证码服务域名，页面就与其同源，SDK 的 XHR 才能发出去。
-        val cfg = JSONObject()
-            .put("captchaId", captchaId)
-            .put("type", type)
-            .put("tip", tip)
-            .toString()
+    private fun expired(): Boolean {
+        if (deadline <= 0L || SystemClock.elapsedRealtime() < deadline) return false
+        if (!completed && !isFinishing) finish()
+        return true
+    }
 
-        val rawHtml = runCatching {
-            assets.open("captcha.html").bufferedReader().use { it.readText() }
-        }.getOrElse {
-            binding.toolbar.subtitle = "资源读取失败"
-            "<html><body>captcha.html missing</body></html>"
-        }
+    override fun onResume() {
+        super.onResume()
+        expired()
+    }
 
-        // WebView 自己加载 SDK 会超时，改用 OkHttp 下下来内联。
-        // 关键：SDK 依赖 jQuery，必须先加载 jQuery，否则 SDK 一执行就抛
-        // "jQuery is not defined"，导致 initCXCaptcha 永远不出现。
-        binding.toolbar.subtitle = "正在准备验证码…"
-        lifecycleScope.launch {
-            val libs = withContext(Dispatchers.IO) {
-                val jq = runCatching {
-                    com.xxt.sign.net.Http.base.get(JQUERY_URL).body
-                }.getOrDefault("")
-                val sdk = runCatching {
-                    com.xxt.sign.net.Http.base.get(SDK_URL).body
-                }.getOrDefault("")
-                jq to sdk
-            }
-            val (jquery, sdk) = libs
-
-            val libTag = buildString {
-                if (jquery.length > 5000) append("<script>").append(jquery).append("</script>")
-                else append("<script src=\"").append(JQUERY_URL).append("\"></script>")
-                if (sdk.length > 5000) append("<script>").append(sdk).append("</script>")
-                else append("<script src=\"").append(SDK_URL).append("\"></script>")
-            }
-            binding.toolbar.subtitle =
-                "jQuery ${jquery.length} / SDK ${sdk.length} 字节"
-
-            val html = rawHtml.replace("<!--LIB-->", libTag).replace("__CONFIG__", cfg)
-            web.loadDataWithBaseURL("https://captcha.chaoxing.com/", html, "text/html", "utf-8", null)
+    private fun onCurrentPage(id: Int, action: () -> Unit) {
+        runOnUiThread {
+            if (id == generation && !completed && !isFinishing && !isDestroyed && !expired()) action()
         }
     }
 
+    private fun showLoadFailure() {
+        generation++
+        watchdog?.cancel()
+        loading?.cancel()
+        binding.web.stopLoading()
+        binding.web.visibility = android.view.View.INVISIBLE
+        binding.toolbar.subtitle = "验证码加载失败，请重新加载或取消"
+    }
+
+    private fun reload(config: JSONObject) {
+        if (expired()) return
+        val id = ++generation
+        loading?.cancel()
+        watchdog?.cancel()
+        binding.web.stopLoading()
+        binding.web.visibility = android.view.View.INVISIBLE
+        binding.toolbar.subtitle = "正在加载验证码…"
+        val cfg = config.put("generation", id).toString().replace("<", "\\u003c")
+        watchdog = lifecycleScope.launch {
+            delay(25_000L)
+            if (id == generation && !completed) showLoadFailure()
+        }
+        loading = lifecycleScope.launch {
+            try {
+                val html = withContext(Dispatchers.IO) {
+                    val jquery = async { script(JQUERY_URL) }
+                    val sdk = async { script(SDK_URL) }
+                    val template = assets.open("captcha.html").bufferedReader().use { it.readText() }
+                    template.replace("__CONFIG__", cfg).replace("<!--LIB-->", jquery.await() + sdk.await())
+                }
+                if (id != generation || expired() || isFinishing) return@launch
+                binding.web.visibility = android.view.View.VISIBLE
+                binding.web.loadDataWithBaseURL("https://captcha.chaoxing.com/", html, "text/html", "utf-8", null)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (id == generation) showLoadFailure()
+            }
+        }
+    }
+
+    private fun script(url: String): String {
+        val response = scriptClient.get(url)
+        val js = response.body.trimStart('\uFEFF', ' ', '\n', '\r', '\t')
+        check(response.code in 200..299 && js.isNotBlank() && !js.startsWith('<'))
+        check(!response.headers["Content-Type"].orEmpty().contains("text/html", ignoreCase = true))
+        return "<script>\n${js.replace("</script", "<\\/script", ignoreCase = true)}\n</script>"
+    }
+
+    override fun onDestroy() {
+        generation++
+        loading?.cancel()
+        watchdog?.cancel()
+        binding.web.apply {
+            stopLoading()
+            removeJavascriptInterface("XxtCaptcha")
+            (parent as? android.view.ViewGroup)?.removeView(this)
+            destroy()
+        }
+        super.onDestroy()
+    }
+
     companion object {
+        private val scriptClient by lazy { Http.base.newBuilder().callTimeout(12, TimeUnit.SECONDS).build() }
+        private const val EXTRA_DEADLINE = "deadline"
         private const val EXTRA_CAPTCHA_ID = "captcha_id"
         private const val EXTRA_TYPE = "type"
         private const val EXTRA_TIP = "tip"
@@ -169,12 +239,14 @@ class CaptchaActivity : AppCompatActivity() {
             captchaId: String,
             type: String,
             tip: String,
-            title: String? = null
+            title: String? = null,
+            deadline: Long = 0L
         ): Intent = Intent(ctx, CaptchaActivity::class.java)
             .putExtra(EXTRA_ACCOUNT_ID, accountId.orEmpty())
             .putExtra(EXTRA_CAPTCHA_ID, captchaId)
             .putExtra(EXTRA_TYPE, type)
             .putExtra(EXTRA_TIP, tip)
             .putExtra(EXTRA_TITLE, title)
+            .putExtra(EXTRA_DEADLINE, deadline)
     }
 }

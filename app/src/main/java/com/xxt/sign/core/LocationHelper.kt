@@ -11,8 +11,6 @@ import android.os.Looper
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 
@@ -585,45 +583,6 @@ object LocationHelper {
             true
         )
         return converted
-    }
-
-    private val bd09CacheLock = Mutex()
-
-    @Volatile
-    private var bd09Cached: Pair<Long, Bd09Fix>? = null
-
-    @Volatile
-    private var bd09CachedSource: String = ""
-
-    /** 修改系统定位来源设置后立即清掉 90 秒单飞缓存 */
-    fun invalidateBd09Cache() {
-        bd09Cached = null
-        bd09CachedSource = ""
-    }
-
-    /**
-     * 带 90 秒并发单飞复用的 [currentBd09]（多账号并发签同一个位置活动时只定位一次）。
-     */
-    suspend fun currentBd09Shared(
-        ctx: Context,
-        maxAgeMs: Long = 90_000L,
-        timeoutMs: Long = 15_000L
-    ): Bd09Fix? {
-        val declared = Settings.systemCoordSource
-        bd09Cached?.let { (at, fix) ->
-            if (bd09CachedSource == declared && System.currentTimeMillis() - at <= maxAgeMs) return fix
-        }
-        return bd09CacheLock.withLock {
-            bd09Cached?.let { (at, fix) ->
-                if (bd09CachedSource == declared && System.currentTimeMillis() - at <= maxAgeMs) {
-                    return@withLock fix
-                }
-            }
-            val fix = currentBd09(ctx, declared, timeoutMs) ?: return@withLock null
-            bd09Cached = System.currentTimeMillis() to fix
-            bd09CachedSource = declared
-            fix
-        }
     }
 
     /**

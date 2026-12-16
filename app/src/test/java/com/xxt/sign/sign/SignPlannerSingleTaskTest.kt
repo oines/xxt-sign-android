@@ -1,16 +1,13 @@
 package com.xxt.sign.sign
 
+import com.xxt.sign.core.Account
 import com.xxt.sign.net.CxApi
 import org.json.JSONObject
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/**
- * 「所有选中账号的签到任务是同一个 → 一次性签完」的语义锁。
- *
- * 这条规则直接决定签到码 / 二维码要不要问第二次，所以单独抽成 [SignPlanner.singleTask] 来测。
- */
+/** 同一活动绑定检测或推送时的账号集合，用户确认前不得换人。 */
 class SignPlannerSingleTaskTest {
 
     private fun detected(aid: String, accounts: List<String> = listOf("a", "b")) = SignPlanner.Detected(
@@ -26,30 +23,27 @@ class SignPlannerSingleTaskTest {
         detail = JSONObject()
     )
 
-    /** 多个账号都在同一个活动里 → detect 只产出一个元素 → 一次签完 */
+    private fun accounts(vararg ids: String) = ids.map { Account(id = it, phone = "") }
+
     @Test
-    fun `多个账号同一个活动时是单个任务`() {
-        val list = listOf(detected("1001", listOf("a", "b", "c")))
-        assertEquals("1001", SignPlanner.singleTask(list)?.aid)
+    fun `账号顺序发生变化仍可处理同一个活动`() {
+        assertTrue(detected("1001").matches(accounts("b", "a")))
     }
 
-    /** 两个不同活动 → 不是单个任务，必须让用户先选 */
     @Test
-    fun `不同活动时不是单个任务`() {
-        val list = listOf(detected("1001"), detected("1002"))
-        assertNull(SignPlanner.singleTask(list))
+    fun `人数相同但换了一个账号必须重新检测`() {
+        assertFalse(detected("1001").matches(accounts("a", "c")))
     }
 
-    /** 什么都没检测到 → 也不是单个任务 */
     @Test
-    fun `空列表不是单个任务`() {
-        assertNull(SignPlanner.singleTask(emptyList()))
+    fun `删除或增加账号后原操作失效`() {
+        val task = detected("1001")
+        assertFalse(task.matches(accounts("a")))
+        assertFalse(task.matches(accounts("a", "b", "c")))
     }
 
-    /** 只有一个账号、一个活动 → 同样是单个任务 */
     @Test
-    fun `单账号单活动`() {
-        val list = listOf(detected("1001", listOf("a")))
-        assertEquals("1001", SignPlanner.singleTask(list)?.aid)
+    fun `空账号不能执行`() {
+        assertFalse(detected("1001", emptyList()).matches(emptyList()))
     }
 }

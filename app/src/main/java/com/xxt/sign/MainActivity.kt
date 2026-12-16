@@ -68,11 +68,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        isForeground = true
+        resumed = true
+        signPageVisible = currentTab == R.id.nav_sign
     }
 
     override fun onPause() {
-        isForeground = false
+        resumed = false
+        signPageVisible = false
         super.onPause()
     }
 
@@ -83,7 +85,7 @@ class MainActivity : AppCompatActivity() {
         intent?.removeExtra(EXTRA_PUSH_AID)
         binding.bottomNav.selectedItemId = R.id.nav_sign
         val signFrag = supportFragmentManager.findFragmentByTag(TAG_SIGN) as? SignFragment
-        signFrag?.onPushIntentArrived()
+        signFrag?.onPushIntentArrived(aid)
     }
 
     /** 刷新工具栏切换按钮：只在「做题」页显示，标题表示点了会切到哪 */
@@ -135,19 +137,23 @@ class MainActivity : AppCompatActivity() {
         }
         if (target.isAdded) ft.show(target) else ft.add(R.id.container, target, tag)
         ft.commitNow()
+        signPageVisible = resumed && itemId == R.id.nav_sign
         updateModeMenu()
     }
+
+    private var resumed = false
 
     companion object {
         const val EXTRA_PUSH_AID = "extra_push_aid"
 
-        /** App 是否在前台：推送服务用它决定「弹卡片」还是「发通知」 */
+        /** 只有前台正在展示签到卡片的页面才可省略系统通知。 */
         @Volatile
-        var isForeground: Boolean = false
+        var signPageVisible: Boolean = false
             private set
 
         fun pushIntent(ctx: Context, aid: String): Intent =
             Intent(ctx, MainActivity::class.java)
+                .setAction("com.xxt.sign.OPEN_PUSH.$aid")
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 .putExtra(EXTRA_PUSH_AID, aid)
 

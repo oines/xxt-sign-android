@@ -15,6 +15,8 @@ import com.xxt.sign.core.LogStore
 import com.xxt.sign.core.Settings
 import com.xxt.sign.net.CxApi
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -61,7 +63,7 @@ object ImPushManager {
         val detail: String = "未开启"
     )
 
-    /** 一次秒弹：推送内容 + 已经核实过的活动 + 推送来自哪个账号 */
+    /** 详情未能核实时只提供重新检测入口，不能直接提交。 */
     data class PushEvent(
         val notice: ImSignNotice,
         val detected: SignPlanner.Detected,
@@ -80,8 +82,8 @@ object ImPushManager {
     /** 忽略超过 5 分钟的历史离线消息，防止刚连上时把旧签到弹出来 */
     internal const val MAX_MSG_AGE_MS = 5 * 60_000L
 
-    /** 同一个 aid 10 分钟内只弹一次 */
-    internal const val DEDUP_TTL_MS = 10 * 60_000L
+    /** 同一个活动的去重窗口和卡片有效期一致 */
+    internal const val DEDUP_TTL_MS = MAX_MSG_AGE_MS
 
     private const val LOGIN_TIMEOUT_MS = 20_000L
 
@@ -110,10 +112,9 @@ object ImPushManager {
     @Volatile
     private var activeImUser: String = ""
 
-    @Volatile
-    private var latestPendingEvent: PushEvent? = null
+    private val pending = LinkedHashMap<String, PushEvent>()
 
-    /** 后台通知回调：由 [SignPushService] 注册，App 不在前台时弹通知 */
+    /** 签到页不可见时由 [SignPushService] 发通知。 */
     @Volatile
     var onPushAlert: ((PushEvent) -> Unit)? = null
 
@@ -166,27 +167,26 @@ object ImPushManager {
     // -------------------------------------------------------------- 对外状态
 
     /** 取出尚未处理的最新秒弹（5 分钟内有效）；[aid] 非空时只匹配该活动 */
-    fun peekPending(aid: String? = null): PushEvent? {
-        val ev = latestPendingEvent ?: return null
-        if (System.currentTimeMillis() - ev.receivedAt > MAX_MSG_AGE_MS) {
-            latestPendingEvent = null
-            return null
-        }
-        if (!aid.isNullOrBlank() && ev.detected.aid != aid) return null
-        return ev
+    fun peekPending(aid: String? = null): PushEvent? = synchronized(pending) {
+        prunePending()
+        if (aid == null) pending.values.lastOrNull() else pending[aid]
+    }
+
+    private fun prunePending() {
+        val now = System.currentTimeMillis()
+        pending.values.removeAll { now - it.receivedAt >= MAX_MSG_AGE_MS }
     }
 
     /**
-     * 标记这条推送已被用户处理（点了「立即签到」或「忽略」）。
+     * 标记这条推送已被用户处理（全部成功或主动忽略）。
      * **只在用户真正处理时调用**：太早清掉会让旋转屏幕后的卡片凭空消失。
      */
     fun consumePending(aid: String) {
-        val ev = latestPendingEvent ?: return
-        if (ev.detected.aid == aid) latestPendingEvent = null
+        synchronized(pending) { pending.remove(aid) }
     }
 
     fun clearPending() {
-        latestPendingEvent = null
+        synchronized(pending) { pending.clear() }
     }
 
     /** 刷课页选中的那个账号 */
@@ -223,6 +223,10 @@ object ImPushManager {
             return@withLock null
         }
 
+        if (activeAccount?.id != account.id) {
+            clearPending()
+            synchronized(dedupLock) { recentAids.clear() }
+        }
         activeAccount = account
         _status.value = Status(
             state = State.CONNECTING,
@@ -266,7 +270,7 @@ object ImPushManager {
         val wasRunning = _status.value.state != State.STOPPED
         activeAccount = null
         activeImUser = ""
-        latestPendingEvent = null
+        clearPending()
         if (sdkInitialized) {
             withContext(Dispatchers.IO) {
                 runCatching {
@@ -378,61 +382,52 @@ object ImPushManager {
             LogStore.add("[IM] 忽略历史消息：${notice.displayTitle}（aid=${notice.aid}）", true)
             return
         }
+        val source = activeAccount ?: return
         if (!recordAidIfNew(notice.aid, now)) return
 
-        scope.launch { processNotice(notice) }
+        scope.launch { processNotice(notice, source.id) }
     }
 
-    private suspend fun processNotice(notice: ImSignNotice) {
-        val src = activeAccount ?: return
-        val (session, err) = SignEngine.sessionFor(src)
-        if (session == null) {
-            LogStore.add("[IM] 收到 ${notice.displayTitle}，但账号会话不可用：$err", false)
-            forgetAid(notice.aid)
-            return
-        }
-
-        // 拉不到详情就别硬弹：伪造的 detail 会让后续按「普通签到」直接提交
-        val detail: JSONObject? = runCatching { CxApi(session).signDetail(notice.aid) }.getOrNull()
-        if (detail == null) {
-            LogStore.add("[IM] 收到 ${notice.displayTitle}（aid=${notice.aid}），但活动详情拉不到，跳过", false)
-            forgetAid(notice.aid)
-            return
-        }
-        if (detail.optInt("status", 1) == 2) {
-            LogStore.add("[IM] 活动已结束，跳过：${notice.displayTitle}（aid=${notice.aid}）", true)
-            return
-        }
-
-        val courseId = notice.courseId.ifBlank { detail.optString("courseId") }
-        val classId = notice.classId.ifBlank { detail.optString("clazzId") }
+    private suspend fun processNotice(notice: ImSignNotice, sourceId: String) {
+        val src = activeAccount?.takeIf { it.id == sourceId } ?: return
+        val confirmed = readNoticeDetail(src, notice)
+        if (activeAccount?.id != sourceId || studyAccount()?.id != sourceId || !Settings.imPushEnabled) return
+        val detail = confirmed ?: JSONObject()
+        if (confirmed == null) LogStore.add("[IM] 活动详情暂时不可用，保留重新检测入口", false)
+        if (detail.optInt("status", 1) != 1 || !isFreshMessage(notice.receivedAt)) return
+        val course = SignEngine.resolveCourse(detail, com.xxt.sign.net.Course(notice.courseId, notice.classId, notice.courseName))
+        val courseId = course.courseId
+        val classId = course.classId
         val filter = Settings.courseFilter
-        if (filter.isNotEmpty() && courseId.isNotBlank() && classId.isNotBlank() &&
-            "$courseId:$classId" !in filter
-        ) {
-            LogStore.add("[IM] ${notice.displayTitle} 不在已选课堂范围内，已忽略", true)
+        if (filter.isNotEmpty() && courseId.isNotBlank() && classId.isNotBlank() && course.key !in filter) {
+            forgetAid(notice.aid)
             return
         }
 
-        val otherId = detail.optInt("otherId", -1)
-        val label = if (otherId >= 0) CxApi.label(detail) else notice.typeLabel
-        val targets = signTargetAccounts()
+        val otherId = if (courseId.isBlank() || classId.isBlank()) -1 else detail.optInt("otherId", -1)
+        val label = if (otherId >= 0) CxApi.label(detail) else "活动待核实，请重新检测"
+        val targets = SignPlanner.selectedAccounts()
         val detected = SignPlanner.Detected(
             aid = notice.aid,
             courseId = courseId,
             classId = classId,
-            courseName = notice.courseName.ifBlank { "未知课程" },
+            courseName = course.name.ifBlank { "未知课程" },
             otherId = otherId,
             isSignOut = notice.isSignOut ||
                 detail.optInt("activeType", CxApi.TYPE_ACTIVITY_SIGN) == CxApi.TYPE_ACTIVITY_SIGN_OUT,
             label = label,
             accountIds = targets.map { it.id },
             accountNames = targets.map { it.display },
-            detail = detail
+            detail = detail,
+            fromPush = true
         )
 
-        val event = PushEvent(notice, detected, src.id, src.display)
-        latestPendingEvent = event
+        val event = PushEvent(notice, detected, src.id, src.display, notice.receivedAt.coerceAtMost(System.currentTimeMillis()))
+        synchronized(pending) {
+            if (activeAccount?.id != src.id || !Settings.imPushEnabled) return
+            prunePending()
+            pending[detected.aid] = event
+        }
         LogStore.add(
             "[IM] 捕获推送：${detected.title}（aid=${detected.aid}，来自 ${src.display}，" +
                 "将对 ${targets.size} 个已选账号执行）",
@@ -442,12 +437,28 @@ object ImPushManager {
         onPushAlert?.invoke(event)
     }
 
-    /** 真正要签的账号 = 签到页勾选的那批（和「检测签到」按钮同一套语义） */
-    private fun signTargetAccounts(): List<Account> {
-        val all = AccountStore.accounts.value
-        val ids = Settings.signAccountIds
-        if (ids.isEmpty()) return all
-        return all.filter { it.id in ids }.ifEmpty { all }
+    /** 只重试读取，不触发签到。切换来源账号、关闭推送、消息过期都立即停止。 */
+    private suspend fun readNoticeDetail(src: Account, notice: ImSignNotice): JSONObject? {
+        var api: CxApi? = null
+        for (pause in listOf(0L, 1_000L, 3_000L)) {
+            delay(pause)
+            if (activeAccount?.id != src.id || studyAccount()?.id != src.id || !Settings.imPushEnabled ||
+                !isFreshMessage(notice.receivedAt)) return null
+            try {
+                if (api == null) {
+                    val account = AccountStore.get(src.id) ?: return null
+                    val (session, _) = SignEngine.prepareSignAccount(account)
+                    if (session == null) continue
+                    api = CxApi(session)
+                }
+                return api.signDetail(notice.aid)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                LogStore.add("[IM] 读取推送活动详情失败", false)
+            }
+        }
+        return null
     }
 
     internal fun isFreshMessage(msgTime: Long, now: Long = System.currentTimeMillis()): Boolean {

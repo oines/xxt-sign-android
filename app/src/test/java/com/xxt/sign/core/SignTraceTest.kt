@@ -43,10 +43,10 @@ class SignTraceTest {
             account = "测试同学",
             aid = "900001",
             method = "POST",
-            url = "https://mobilelearn.chaoxing.com/pptSign/stuSignajax?activeId=900001",
+            url = "https://mobilelearn.chaoxing.com/pptSign/stuSignajax?validate=private_check",
             headers = mapOf(
                 "User-Agent" to "TestUA",
-                "Referer" to "https://mobilelearn.chaoxing.com/newsign/preSign?activePrimaryId=900001",
+                "Referer" to "https://mobilelearn.chaoxing.com/newsign/preSign?rcode=private_qr",
                 "Cookie" to "secret_cookie_value",
                 "Authorization" to "secret_auth_value"
             ),
@@ -55,16 +55,22 @@ class SignTraceTest {
                 "activeId" to "900001",
                 "courseId" to "200001",
                 "latitude" to "31.895262",
+                "currentFaceId" to "private_face",
+                "objectId" to "private_photo",
+                "locationResult" to "private_location",
+                "enc2" to "private_challenge",
+                "validate" to "private_proof",
+                "futureField" to "private_unknown",
                 "name" to "张三",
                 "uid" to "10086",
                 "deviceCode" to "abcdef0123456789",
                 "location" to "{\"result\":\"success\",\"address\":\"一教302\"}"
             ),
             code = 200,
-            finalUrl = "https://mobilelearn.chaoxing.com/pptSign/stuSignajax?activeId=900001",
+            finalUrl = "https://mobilelearn.chaoxing.com/pptSign/stuSignajax?enc=private_redirect",
             durationMs = 42L,
             responseHeaders = respHeaders,
-            body = "签到环境异常，请重新进入签到页"
+            body = "validate_private_reply"
         )
 
         val traceFile = File(SignTrace.traceFilePath())
@@ -81,10 +87,11 @@ class SignTraceTest {
         assertEquals("900001", j.getString("aid"))
         assertEquals("POST", j.getString("method"))
         assertEquals(200, j.getInt("code"))
-        assertEquals("签到环境异常，请重新进入签到页", j.getString("body"))
+        assertFalse(raw.contains("private_"))
+        assertFalse(j.has("body"))
+        assertEquals("validate_private_reply".length, j.getInt("bodyLen"))
         assertEquals("200001", j.getJSONObject("form").getString("courseId"))
-        // 位置坐标要留着（排查定位问题靠它），个人身份字段全部打码
-        assertEquals("31.895262", j.getJSONObject("form").getString("latitude"))
+        assertEquals("***", j.getJSONObject("form").getString("latitude"))
         val form = j.getJSONObject("form")
         assertEquals("***", form.getString("name"))
         assertEquals("***", form.getString("uid"))
@@ -94,7 +101,7 @@ class SignTraceTest {
         assertFalse("地址不应落盘", raw.contains("一教302"))
         // 账号显示名也打码
         assertEquals("测***", j.getString("account"))
-        assertEquals("TestUA", j.getJSONObject("headers").getString("User-Agent"))
+        assertFalse(j.getJSONObject("headers").has("User-Agent"))
         assertFalse(j.getJSONObject("headers").has("Cookie"))
         assertFalse(j.getJSONObject("headers").has("Authorization"))
 
@@ -134,7 +141,7 @@ class SignTraceTest {
     }
 
     @Test
-    fun savesAndRotatesPreSignHtmlAndClearRemovesFiles() {
+    fun doesNotStoreHtmlAndClearRemovesLegacyFiles() {
         SignTrace.record(
             step = "preSign",
             account = "账号A",
@@ -159,16 +166,18 @@ class SignTraceTest {
 
         val latest = File(SignTrace.lastPreSignHtmlPath())
         val backup = File(dir, "last_presign.1.html")
-        assertEquals("<html><body>second-presign</body></html>", latest.readText(Charsets.UTF_8))
-        assertEquals("<html><body>first-presign</body></html>", backup.readText(Charsets.UTF_8))
+        assertFalse(latest.exists())
+        assertFalse(backup.exists())
 
         val lines = File(SignTrace.traceFilePath()).readLines()
         assertEquals(2, lines.size)
         val second = JSONObject(lines[1])
-        assertEquals("last_presign.html", second.getString("htmlFile"))
-        assertEquals("签到成功", second.getString("statusContent"))
+        assertFalse(lines.any { it.contains("-presign") || it.contains("签到成功") })
+        assertTrue(second.getBoolean("hasStatus"))
         assertFalse("preSign HTML 不应全文塞进 jsonl 的 body 字段", second.has("body"))
 
+        latest.writeText("old")
+        backup.writeText("old")
         SignTrace.clear()
         assertFalse(File(SignTrace.traceFilePath()).exists())
         assertFalse(latest.exists())

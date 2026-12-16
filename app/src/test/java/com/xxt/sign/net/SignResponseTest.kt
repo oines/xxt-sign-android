@@ -1,6 +1,7 @@
 package com.xxt.sign.net
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -32,6 +33,32 @@ class SignResponseTest {
         val r = SignResponse.classify("validate")
         assertTrue(r is SignOutcome.NeedCaptcha)
         assertEquals("validate", (r as SignOutcome.NeedCaptcha).raw)
+    }
+
+    @Test
+    fun distinguishesManualRequestFromFailuresAndHtml() {
+        val raw = "validate_sample_part"
+        assertEquals("sample_part", SignResponse.captcha(raw)?.enc2)
+        assertEquals(SignResponse.captcha(raw), SignResponse.classify(raw))
+        assertTrue(SignResponse.classify("请完成人机验证") is SignOutcome.NeedCaptcha)
+        for (msg in listOf("验证码已经过期", "验证码错误", "人机验证失败", "<html>captcha validate</html>")) {
+            assertTrue(msg, SignResponse.classify(msg) is SignOutcome.Failed)
+        }
+    }
+
+    @Test
+    fun distinguishesExistingAttendanceFromBlockedAttempts() {
+        assertTrue((SignResponse.classify("您已签到过了") as SignOutcome.Done).alreadySigned)
+        assertFalse((SignResponse.classify("success") as SignOutcome.Done).alreadySigned)
+        assertEquals(SignOutcome.Blocked("不允许重复签到"), SignResponse.classify("不允许重复签到"))
+        assertTrue(SignResponse.classify("同一设备不允许重复签到") is SignOutcome.Blocked)
+    }
+
+    @Test
+    fun neverSwitchesRouteOnAmbiguousTimeoutOrCancellation() {
+        assertTrue(canRetryRead(java.net.UnknownHostException()))
+        assertFalse(canRetryRead(java.net.SocketTimeoutException()))
+        assertFalse(canRetryRead(java.io.IOException("Canceled")))
     }
 
     @Test

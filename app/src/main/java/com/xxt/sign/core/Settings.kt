@@ -93,6 +93,22 @@ object Settings {
         }?.name
     }
 
+    // ------------------------------------------------------------ 人脸签到
+
+    /**
+     * 只在收到本次签到成功的结果后保存。再次要求人脸或移除账号时清除。
+     */
+    fun faceObjectId(accountId: String): String? =
+        sp.getString("face_" + accountId, null)?.takeIf { it.isNotBlank() }
+
+    fun setFaceObjectId(accountId: String, objectId: String) {
+        sp.edit().putString("face_" + accountId, objectId).apply()
+    }
+
+    fun clearFaceObjectId(accountId: String) {
+        sp.edit().remove("face_" + accountId).apply()
+    }
+
     /**
      * 「立即签到」要处理的账号（多选）。
      *
@@ -116,10 +132,15 @@ object Settings {
      */
     var homeworkCourseFilter: Set<String>
         get() = runCatching {
-            val arr = org.json.JSONArray(sp.getString("homeworkCourseFilter", "[]"))
+            val key = "homeworkCourseFilter:$studyAccountId"
+            if (!sp.contains(key) && sp.contains("homeworkCourseFilter") && studyAccountId.isNotBlank()) {
+                sp.edit().putString(key, sp.getString("homeworkCourseFilter", "[]"))
+                    .remove("homeworkCourseFilter").apply()
+            }
+            val arr = org.json.JSONArray(sp.getString(key, "[]"))
             (0 until arr.length()).map { arr.getString(it) }.toSet()
         }.getOrDefault(emptySet())
-        set(v) = sp.edit().putString("homeworkCourseFilter", org.json.JSONArray(v.toList()).toString()).apply()
+        set(v) = sp.edit().putString("homeworkCourseFilter:$studyAccountId", org.json.JSONArray(v.toList()).toString()).apply()
 
     /** 已手动指定的签到码（留空表示用服务端活动里的签到码） */
     var manualSignCode: String
@@ -187,9 +208,7 @@ object Settings {
     /**
      * 签到抓包落盘（默认关）。
      *
-     * 打开后 CxApi 会把 signDetail / preSign / stuSignajax 等请求的 URL、表单、状态码和响应体
-     * 写到 `getExternalFilesDir("sign_trace")`，方便 adb 直读排查「签到环境异常」。
-     * Cookie / Authorization 不落盘，姓名 / 学号 / 设备码 / 地址会打码。
+     * 只保存请求摘要。查询参数、原始响应、预签到网页不落盘。
      */
     var signTraceEnabled: Boolean
         get() = sp.getBoolean("signTraceEnabled", false)
@@ -227,26 +246,35 @@ object Settings {
         get() = sp.getInt("jitter", 6).coerceIn(0, 60)
         set(v) = sp.edit().putInt("jitter", v.coerceIn(0, 60)).apply()
 
-    /**
-     * 课堂白名单，元素形如 "courseId:classId"。
-     * 为空 = 该账号全部课程。
-     */
+    /** 以实际账号集合隔离课堂范围，包括「全部账号」时的新增与删除。 */
+    private fun signCourseKey(): String {
+        val selected = signAccountIds
+        val key = AccountStore.accounts.value.map { it.id }.filter { selected.isEmpty() || it in selected }
+            .sorted().joinToString(",")
+        if (key.isNotEmpty() && sp.contains("courseFilter")) {
+            val editor = sp.edit()
+            for (name in listOf("courseFilter", "courseNames")) {
+                if (!sp.contains("$name:$key")) editor.putString("$name:$key", sp.getString(name, null))
+                editor.remove(name)
+            }
+            editor.apply()
+        }
+        return key
+    }
+
     var courseFilter: Set<String>
         get() = runCatching {
-            val arr = org.json.JSONArray(sp.getString("courseFilter", "[]"))
+            val arr = org.json.JSONArray(sp.getString("courseFilter:${signCourseKey()}", "[]") ?: "[]")
             (0 until arr.length()).map { arr.getString(it) }.toSet()
         }.getOrDefault(emptySet())
-        set(v) = sp.edit()
-            .putString("courseFilter", org.json.JSONArray(v.toList()).toString())
-            .apply()
+        set(v) = sp.edit().putString("courseFilter:${signCourseKey()}", org.json.JSONArray(v.toList()).toString()).apply()
 
-    /** 白名单的展示名，key 同上，仅用于 UI */
     var courseNames: Map<String, String>
         get() = runCatching {
-            val o = org.json.JSONObject(sp.getString("courseNames", "{}"))
+            val o = org.json.JSONObject(sp.getString("courseNames:${signCourseKey()}", "{}") ?: "{}")
             o.keys().asSequence().associateWith { o.optString(it) }
         }.getOrDefault(emptyMap())
-        set(v) = sp.edit().putString("courseNames", org.json.JSONObject(v as Map<*, *>).toString()).apply()
+        set(v) = sp.edit().putString("courseNames:${signCourseKey()}", org.json.JSONObject(v as Map<*, *>).toString()).apply()
 
     // ---------------------------------------------------------------- 刷课
 

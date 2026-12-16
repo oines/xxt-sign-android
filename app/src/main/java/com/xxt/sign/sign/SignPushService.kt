@@ -74,7 +74,7 @@ class SignPushService : Service() {
         }
 
         ImPushManager.onPushAlert = { event ->
-            if (!MainActivity.isForeground) notifySignPush(event)
+            if (!MainActivity.signPageVisible) notifySignPush(event)
         }
 
         if (statusJob == null) {
@@ -189,9 +189,10 @@ class SignPushService : Service() {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setDefaults(NotificationCompat.DEFAULT_ALL)
             .setAutoCancel(true)
+            .setTimeoutAfter((event.receivedAt + ImPushManager.MAX_MSG_AGE_MS - System.currentTimeMillis()).coerceAtLeast(1L))
             .setContentIntent(pi)
             .build()
-        runCatching { nm.notify(NOTIFY_ALERT_BASE + (d.aid.hashCode() and 0x0FFF), n) }
+        runCatching { nm.notify(d.aid, NOTIFY_ALERT_BASE, n) }
     }
 
     companion object {
@@ -200,6 +201,9 @@ class SignPushService : Service() {
         private const val CHANNEL_ALERT = "xxt_im_push_alert"
         private const val NOTIFY_ONGOING = 1004
         private const val NOTIFY_ALERT_BASE = 2000
+        fun cancelAlert(ctx: Context, aid: String) {
+            ctx.getSystemService(NotificationManager::class.java)?.cancel(aid, NOTIFY_ALERT_BASE)
+        }
         private const val REQ_OPEN_APP = 2001
         private const val REQ_STOP = 2002
 

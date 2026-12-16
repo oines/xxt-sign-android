@@ -8,14 +8,17 @@ import com.xxt.sign.net.Course
 import com.xxt.sign.net.CxApi
 import com.xxt.sign.net.CxSession
 import com.xxt.sign.net.SignOptions
+import com.xxt.sign.net.SignReadError
 import com.xxt.sign.net.SignOutcome
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
 
@@ -25,7 +28,10 @@ import org.json.JSONObject
  */
 object SignEngine {
 
-    enum class SignStatus { DONE, NEED_CAPTCHA, NEED_HUMAN, BLOCKED, FAILED, NO_ACTIVITY }
+    enum class SignStatus(val label: String) {
+        DONE("成功"), NEED_CAPTCHA("需验证"), NEED_HUMAN("需人工"), NEED_PHOTO("需拍照"), NEED_FACE("需人脸"),
+        BLOCKED("未提交或受限"), FAILED("失败"), UNKNOWN("待核实"), CANCELLED("取消或超时"), NO_ACTIVITY("未开放或已结束")
+    }
 
     data class Outcome(
         val accountId: String,
@@ -43,32 +49,37 @@ object SignEngine {
     ) {
         val aid: String get() = detail.optString("id").ifBlank { listItem.optString("id") }
         val otherId: Int get() = detail.optInt("otherId", listItem.optInt("otherId", -1))
-        val isSignOut: Boolean get() = detail.optInt("activeType", 2) == CxApi.TYPE_ACTIVITY_SIGN_OUT
+        val isSignOut: Boolean get() = detail.optInt("activeType", listItem.optInt("activeType", 2)) == CxApi.TYPE_ACTIVITY_SIGN_OUT
         val label: String get() = CxApi.label(detail)
         val title: String get() = "${course.name.ifBlank { "课程" }} · $label"
     }
 
     // ------------------------------------------------------------ 会话
 
+    /** 限定课堂列表、推送和签到准备阶段的请求时长，不影响课程下载等长任务。 */
+    private val readListener = object : okhttp3.EventListener() {}
+    suspend fun prepareSignAccount(acc: Account) = kotlinx.coroutines.withContext(Dispatchers.IO) { sessionFor(acc, readListener) }
+
     /** 保证拿到可用会话；返回 (session, 错误信息) */
-    suspend fun sessionFor(acc: Account): Pair<CxSession?, String> {
+    suspend fun sessionFor(acc: Account, queryListener: okhttp3.EventListener? = null): Pair<CxSession?, String> {
         // 在副本上干活：Store 里的实例保持旧值，回写时 StateFlow 才会因为内容变化而发射
         val work = acc.copy()
-        val s = CxSession(work)
-        // 会话有效性只看真实请求：账号管理页过了就算过；没过再用业务页探一次
-        // （sms 账号的账号管理页本来就不渲染 messageName，不能拿它当唯一依据）
-        val probeOk = s.hasCookies() && (s.checkSession() || s.probeSession())
-        return when (SessionGate.decide(work.authType, s.hasCookies(), probeOk)) {
+        val s = CxSession(work, queryListener)
+        val state = s.sessionState()
+        if (state == CxSession.Probe.UNAVAILABLE) return null to "暂时无法确认登录状态，请检查网络后重试"
+        currentCoroutineContext().ensureActive()
+        return when (SessionGate.decide(work.authType, s.hasCookies(), state == CxSession.Probe.VALID)) {
             SessionGate.Action.USE_SESSION -> s to ""
             SessionGate.Action.PASSWORD_LOGIN -> {
                 val err = s.login()
-                AccountStore.upsert(work)
+                currentCoroutineContext().ensureActive()
+                AccountStore.updateIfCurrent(acc, work)
                 if (err.isEmpty()) s to "" else null to err
             }
             SessionGate.Action.GIVE_UP -> {
                 val err = SessionGate.reloginMessage(work.authType)
                 work.lastError = err
-                AccountStore.upsert(work)
+                AccountStore.updateIfCurrent(acc, work)
                 null to err
             }
         }
@@ -76,68 +87,54 @@ object SignEngine {
 
     // -------------------------------------------------------- 活动发现
 
-    private suspend fun resolveCourses(api: CxApi, filter: Set<String>): List<Course> =
-        if (filter.isEmpty()) {
-            api.getCourses()
-        } else {
-            filter.mapNotNull {
-                val p = it.split(':')
-                if (p.size == 2 && p[0].isNotBlank() && p[1].isNotBlank()) Course(p[0], p[1]) else null
+    /** 各来源到达即查，坏记录只标记本课堂结果不完整。 */
+    suspend fun scanActive(
+        api: CxApi,
+        filter: Set<String>,
+        forceCourses: Boolean,
+        requestedAid: String?,
+        onFound: (ActiveActivity) -> Unit,
+        onChecked: (Boolean) -> Unit
+    ) = coroutineScope {
+        val courseSlots = Semaphore(8)
+        val detailSlots = Semaphore(6)
+        fun scan(course: Course) {
+            launch(Dispatchers.IO) {
+                val complete = try {
+                    val page = courseSlots.withPermit { api.activeList(course.courseId, course.classId) }
+                    val details = page.items.filter { requestedAid == null || it.optString("id") == requestedAid }.map { item ->
+                        async {
+                            detailSlots.withPermit {
+                                try {
+                                    val detail = api.signDetail(item.getString("id"))
+                                    if (detail.optInt("status", 1) == 1) {
+                                        onFound(ActiveActivity(detail, resolveCourse(detail, course), item))
+                                    }
+                                    true
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) { false }
+                            }
+                        }
+                    }.awaitAll()
+                    page.complete && details.all { it }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) { false }
+                onChecked(complete)
             }
         }
-
-    /**
-     * 找出某个账号所有进行中的签到 / 签退活动。
-     * 关键：`activeType` 既可能是 2（签到）也可能是 74（签退），两者都要收。
-     *
-     * ## 为什么这里要开两级并发（扫码签到只有 10 秒窗口）
-     *
-     * 原实现是「课程并发 4 + 每个活动**串行** `signDetail`」。一门课的活动列表里
-     * 常常有十几个历史活动（随堂练习/抢答/旧签到），虽然会按 `status` 过滤，
-     * 但**过滤前要先逐个拉详情**，一次 300–600ms，串行下来很容易吃掉 5–10 秒。
-     *
-     * 现在：课程级并发 8、课程内活动详情并发 6。总请求数没变，只是不再排队等。
-     */
-    suspend fun findAllActive(api: CxApi, filter: Set<String> = emptySet()): List<ActiveActivity> {
-        val courses = resolveCourses(api, filter)
-        if (courses.isEmpty()) return emptyList()
-
-        // 并发拉取，但写入要加锁：`any { } + add` 这种先查后写
-        // 两个协程同时进来时会把同一个活动收两遍，最后同一个活动签两次。
-        val lock = Mutex()
-        val found = LinkedHashMap<String, ActiveActivity>()
-        val courseSem = Semaphore(8)
-        coroutineScope {
-            courses.map { course ->
-                async(Dispatchers.IO) {
-                    courseSem.withPermit {
-                        val list = runCatching { api.activeList(course.courseId, course.classId) }
-                            .getOrDefault(emptyList())
-                        // 课程内：先按 aid 去重，再并发拉详情
-                        val aids = list.mapNotNull { it.optString("id").takeIf { id -> id.isNotBlank() } }
-                            .distinct()
-                        val detailSem = Semaphore(6)
-                        aids.map { aid ->
-                            async(Dispatchers.IO) {
-                                if (lock.withLock { found.containsKey(aid) }) return@async
-                                detailSem.withPermit {
-                                    val detail = runCatching { api.signDetail(aid) }.getOrNull()
-                                        ?: return@withPermit
-                                    if (detail.optInt("status", 1) == 2) return@withPermit // 已结束
-                                    val act = list.firstOrNull { it.optString("id") == aid } ?: JSONObject()
-                                    lock.withLock {
-                                        if (!found.containsKey(aid)) {
-                                            found[aid] = ActiveActivity(detail, course, act)
-                                        }
-                                    }
-                                }
-                            }
-                        }.awaitAll()
-                    }
-                }
-            }.awaitAll()
+        if (filter.isEmpty()) {
+            val catalog = api.catalog(forceCourses, ::scan)
+            if (!catalog.complete || catalog.courses.isEmpty()) onChecked(catalog.complete)
+        } else {
+            val names = Settings.courseNames
+            for (key in filter) {
+                val parts = key.split(':')
+                if (parts.size != 2 || parts.any { it.isBlank() || !it.all(Char::isDigit) }) onChecked(false)
+                else scan(Course(parts[0], parts[1], names[key].orEmpty()))
+            }
         }
-        return found.values.toList()
     }
 
     /**
@@ -167,6 +164,7 @@ object SignEngine {
         fallbackCourse: Course? = null
     ): ActiveActivity {
         val detail = api.signDetail(aid)
+        if (detail.optInt("status", 1) != 1) throw SignReadError("活动已结束或未开放，请重新检测", ended = true)
         return ActiveActivity(
             detail = detail,
             course = resolveCourse(detail, fallbackCourse),
@@ -179,6 +177,10 @@ object SignEngine {
     /**
      * 签掉一个具体活动。
      * [validate] 非空时用于人工过完验证码后的重试。
+     *
+     * 同一账号始终使用原会话。设备限制直接交给界面显示。
+     *  - 人脸 `faceFail_<n>` → 带 `faceFailConfirmed=1` 重试一次；
+     *  - `validate_xxx` / `checkFace_xxx` 里的 enc2 → 存进 [SignOptions]，重发时带回。
      */
     suspend fun signOneActivity(
         acc: Account,
@@ -187,33 +189,96 @@ object SignEngine {
         opt: SignOptions,
         validate: String? = null
     ): Outcome {
+        var faceRetries = 0
+        var attempts = 0
+        var last: SignOutcome? = null
+
+        while (attempts < 4) {
+            attempts++
+            val raw = try {
+                submitOnce(api, act, opt, validate)
+            } catch (e: com.xxt.sign.net.CxSessionExpiredException) {
+                return Outcome(
+                    acc.id, acc.display,
+                    "${act.title} ｜ 会话已失效（${e.message}），请重新登录该账号",
+                    false, SignStatus.FAILED
+                )
+            }
+            last = raw
+            when (raw) {
+                is SignOutcome.NeedFace -> {
+                    raw.enc2?.let { opt.enc2 = it }
+                    if (raw.failCode >= 0 && faceRetries < 1) {
+                        faceRetries++
+                        opt.faceFailConfirmed = 1
+                        LogStore.add("[签到] ${act.title}：人脸失败(${raw.failCode})，带确认标记重试", true)
+                        continue
+                    }
+                    break
+                }
+
+                is SignOutcome.NeedCaptcha -> {
+                    raw.enc2?.let { opt.enc2 = it }
+                    break
+                }
+
+                else -> break
+            }
+        }
+
+        val r = last ?: return Outcome(acc.id, acc.display, "${act.title} ｜ 无结果", false, SignStatus.FAILED)
+        return when (r) {
+            is SignOutcome.Done -> {
+                if (!r.alreadySigned) opt.faceObjectId?.let { AccountStore.rememberFaceIfPresent(acc.id, it) }
+                Outcome(acc.id, acc.display, "${act.title} ｜ ${r.msg}", true, SignStatus.DONE)
+            }
+
+            is SignOutcome.NeedCaptcha ->
+                Outcome(acc.id, acc.display, "${act.title} ｜ 服务端要求人机验证", false, SignStatus.NEED_CAPTCHA)
+
+            is SignOutcome.NeedFace ->
+                Outcome(acc.id, acc.display, "${act.title} ｜ ${r.reason}", false, SignStatus.NEED_FACE)
+
+            is SignOutcome.NeedPhoto ->
+                Outcome(acc.id, acc.display, "${act.title} ｜ ${r.msg}", false, SignStatus.NEED_PHOTO)
+
+            is SignOutcome.Blocked ->
+                Outcome(acc.id, acc.display, "${act.title} ｜ ${r.msg}", false, SignStatus.BLOCKED)
+
+            is SignOutcome.Unknown ->
+                Outcome(acc.id, acc.display, "${act.title} ｜ ${r.msg}", false, SignStatus.UNKNOWN)
+
+            is SignOutcome.Failed ->
+                Outcome(acc.id, acc.display, "${act.title} ｜ ${r.msg}", false, SignStatus.FAILED)
+        }
+    }
+
+    /** 真正发一次请求；处理人脸上下文准备与回包判定 */
+    private suspend fun submitOnce(
+        api: CxApi,
+        act: ActiveActivity,
+        opt: SignOptions,
+        validate: String?
+    ): SignOutcome {
         val detail = act.detail
         val prefix = act.title
         val aid = act.aid
 
-        val info = runCatching { api.pptActiveInfo(aid) }.getOrNull()
-        val needV = info?.optInt("ifNeedVCode", 0) ?: 0
-        val needFace = info?.optInt("openCheckFaceFlag", 0) ?: 0
-        val needAddr = info?.optInt("ifopenAddress", 0) ?: 0
-        val prevent = info?.optInt("openPreventCheatFlag", 0) ?: 0
+        val info = api.pptActiveInfo(aid)
+        val needV = info.optInt("ifNeedVCode", 0)
+        val needFace = info.optInt("openCheckFaceFlag", 0)
+        val needAddr = info.optInt("ifopenAddress", 0)
+        val prevent = info.optInt("openPreventCheatFlag", 0)
         val effectiveValidate = validate ?: opt.validate
 
         LogStore.add(
             "[诊断] $prefix aid=$aid ${if (act.isSignOut) "签退" else "签到"} " +
                 "needVCode=$needV 防作弊=$prevent openFace=$needFace openAddress=$needAddr " +
                 "signCode=${if (detail.optString("signCode").isBlank()) "无" else "有"} " +
-                "validate=${if (effectiveValidate.isNullOrBlank()) "无" else "有"}",
+                "validate=${if (effectiveValidate.isNullOrBlank()) "无" else "有"} " +
+                "enc2=${if (opt.enc2.isNullOrBlank()) "无" else "有"}",
             true
         )
-
-        if (needFace == 1) {
-            return Outcome(acc.id, acc.display, "$prefix ｜ 要求人脸识别，无法自动签", false, SignStatus.BLOCKED)
-        }
-        // ifNeedVCode 只是个提示：真正的判据是提交时服务端返回裸的 validate，
-        // 所以不在这里提前拦下来（否则本可以签上的活动会被叫去滑验证码）。
-        if (needV == 1) {
-            LogStore.add("[诊断] $prefix 服务端标记 ifNeedVCode=1，提交时可能要人机验证", true)
-        }
 
         val courseId = act.course.courseId.ifBlank { detail.optString("courseId") }
         val classId = act.course.classId.ifBlank {
@@ -221,33 +286,17 @@ object SignEngine {
         }
         val opt2 = opt.withValidate(effectiveValidate)
 
-        val r = try {
-            api.signActivity(detail, courseId, classId, opt2)
-        } catch (e: com.xxt.sign.net.CxSessionExpiredException) {
-            return Outcome(
-                acc.id, acc.display,
-                "$prefix ｜ 会话已失效（${e.message}），请重新登录该账号",
-                false, SignStatus.FAILED
-            )
+        return try {
+            api.signActivity(detail, courseId, classId, opt2, info)
         } finally {
-            // QR 可能在 API 内刷新；保留解析出的 enc/rcode，验证码重试才能沿用同一上下文。
+            // QR / 人脸 / 验证码上下文都可能被 API 内部刷新，全部回写
             opt.enc = opt2.enc
             opt.rcode = opt2.rcode
             opt.encAt = opt2.encAt
-        }
-
-        return when (r) {
-            is SignOutcome.Done ->
-                Outcome(acc.id, acc.display, "$prefix ｜ ${r.msg}", true, SignStatus.DONE)
-
-            is SignOutcome.NeedCaptcha ->
-                Outcome(acc.id, acc.display, "$prefix ｜ 服务端要求人机验证", false, SignStatus.NEED_CAPTCHA)
-
-            is SignOutcome.Blocked ->
-                Outcome(acc.id, acc.display, "$prefix ｜ ${r.msg}", false, SignStatus.BLOCKED)
-
-            is SignOutcome.Failed ->
-                Outcome(acc.id, acc.display, "$prefix ｜ ${r.msg}", false, SignStatus.FAILED)
+            opt.enc2 = opt2.enc2
+            opt.faceObjectId = opt2.faceObjectId
+            opt.faceEnc = opt2.faceEnc
+            opt.faceCode = opt2.faceCode
         }
     }
 

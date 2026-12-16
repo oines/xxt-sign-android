@@ -14,10 +14,9 @@ data class SignRecord(
     val at: Long,
     val ok: Boolean,
     /** 没签上的原因，签上了就是空 */
-    val reason: String
-) {
-    val okText: String get() = if (ok) "已签到" else "没签上"
-}
+    val reason: String,
+    val okText: String = if (ok) "已签到" else "没签上"
+)
 
 object SignRecordStore {
 
@@ -38,6 +37,7 @@ object SignRecordStore {
                     .put("at", r.at)
                     .put("ok", r.ok)
                     .put("reason", r.reason)
+                    .put("outcome", r.okText)
             )
         }
         sp(context).edit().putString(KEY, arr.toString()).apply()
@@ -55,7 +55,8 @@ object SignRecordStore {
                     title = o.optString("title"),
                     at = o.optLong("at"),
                     ok = o.optBoolean("ok"),
-                    reason = o.optString("reason")
+                    reason = o.optString("reason"),
+                    okText = o.optString("outcome", if (o.optBoolean("ok")) "已签到" else "没签上")
                 )
             }.sortedByDescending { it.at }
         }.getOrDefault(emptyList())

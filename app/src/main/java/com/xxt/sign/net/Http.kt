@@ -2,10 +2,13 @@ package com.xxt.sign.net
 
 import okhttp3.CookieJar
 import okhttp3.Headers
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import java.io.IOException
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -70,6 +73,7 @@ object Http {
         extraHeaders: Map<String, String> = emptyMap()
     ): OkHttpClient = base.newBuilder()
         .cookieJar(jar)
+        .addInterceptor(CampusRoute)
         .addInterceptor { chain ->
             val builder = chain.request().newBuilder().header("User-Agent", ua)
             extraHeaders.forEach { (k, v) -> builder.header(k, v) }
@@ -77,6 +81,44 @@ object Http {
         }
         .build()
 }
+
+/**
+ * 校园定制版兼容：部分学校的签到接口只在 `data-xxt.aichaoxing.com` 上可用，
+ * 但 Host 头仍要是 `mobilelearn.chaoxing.com`。
+ *
+ * 只为读取请求提供备用地址。提交请求和结果未知的超时不得跨域重放。
+ */
+private object CampusRoute : Interceptor {
+    private const val ORIGIN = "mobilelearn.chaoxing.com"
+    private const val CAMPUS = "data-xxt.aichaoxing.com"
+    private const val MARK = "X-Hmt-Campus-Fallback"
+
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val req = chain.request()
+        if (req.header(MARK) != null || req.url.host != ORIGIN || req.method !in setOf("GET", "HEAD")) {
+            return chain.proceed(req)
+        }
+        try {
+            val resp = chain.proceed(req)
+            if (resp.code != 404 || chain.call().isCanceled()) return resp
+            resp.close()
+        } catch (e: IOException) {
+            if (!canRetryRead(e) || chain.call().isCanceled()) throw e
+        }
+        if (chain.call().isCanceled()) throw IOException("请求已取消")
+
+        val alt = req.newBuilder()
+            .url(req.url.newBuilder().host(CAMPUS).build())
+            .header("Host", ORIGIN)
+            .header(MARK, "1")
+            .build()
+        return chain.proceed(alt)
+    }
+}
+
+internal fun canRetryRead(error: IOException): Boolean =
+    error is java.net.UnknownHostException || error is java.net.ConnectException ||
+        error is java.net.NoRouteToHostException
 
 fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 

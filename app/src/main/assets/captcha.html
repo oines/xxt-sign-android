@@ -25,12 +25,9 @@
     if (el) el.textContent = t || '';
   }
 
-  function emit(v) {
-    try { if (window.XxtCaptcha) window.XxtCaptcha.onVerify(v); } catch (e) {}
-  }
-
-  function reportErr(msg) {
-    try { if (window.XxtCaptcha) window.XxtCaptcha.onError(String(msg)); } catch (e) {}
+  function reportErr() {
+    setTip('验证码加载失败，请点下方的“重新加载”。');
+    window.XxtCaptcha.onError(cfg.generation);
   }
 
   var booted = false;
@@ -48,22 +45,24 @@
         language: 'CN',
         type: cfg.type || 'slide',
         onVerify: function (err, data) {
-          if (err) return;
-          var v = (data && data.validate) ? data.validate : '';
-          if (v) emit(v);
+          if (err || !data || typeof data.validate !== 'string' || !data.validate.trim()) {
+            setTip('验证未通过，请重试或重新加载。');
+            window.XxtCaptcha.onRejected(cfg.generation);
+            return;
+          }
+          window.XxtCaptcha.onVerify(cfg.generation, data.validate);
         }
       }, function (instance) {
-        window.__capInstance = instance;
-        try { if (instance && instance.popUp) instance.popUp(); } catch (e) {}
-      }, function (e) {
-        setTip('验证码初始化失败');
-        reportErr(e);
-      });
+        try {
+          if (!instance || typeof instance.popUp !== 'function') return reportErr();
+          instance.popUp();
+          window.XxtCaptcha.onReady(cfg.generation);
+        } catch (e) { reportErr(); }
+      }, reportErr);
       return true;
     } catch (e) {
-      setTip('验证码初始化异常：' + e);
-      reportErr(e);
-      return false;
+      reportErr();
+      return true;
     }
   }
 
@@ -71,9 +70,8 @@
   (function wait() {
     if (boot()) return;
     waited += 200;
-    if (waited > 20000) {
-      setTip('验证码组件加载超时');
-      reportErr('sdk-load-timeout');
+    if (waited > 8000) {
+      reportErr();
       return;
     }
     setTimeout(wait, 200);

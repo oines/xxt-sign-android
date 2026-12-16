@@ -7,8 +7,7 @@ package com.xxt.sign.work
  * （`work/task-list` → `work/phone/task-work` → `work/phone/doHomeWork`），
  * 服务端渲染、一页一题；章节测验是 PC 端 `mooc-ans/api/work` 的整卷接口。
  *
- * 这里**只读**：只用于列表、打开题目和给出 AI 建议，不构造提交表单。
- * 用户明确要求不要用其账号提交任何东西，所以本模块没有任何写请求。
+ * 作业详情以页面返回的表单为准，同一份作业的所有题共用一条作答记录。
  */
 
 /** 作业所属课程（来自刷课页的课程缓存，带 clazzId/cpi） */
@@ -33,15 +32,7 @@ data class HomeworkItem(
     /** 服务端还允许「重做」时为 true（task-work 页里有 redo 入口） */
     val redoable: Boolean = false,
     /** 状态页里的 workAnswerId，重做时要带上 */
-    val answerId: String = "",
-    /** 扫描题型：选择题（单选/多选/判断）数量；未扫描为 0 */
-    val choiceCount: Int = 0,
-    /** 扫描题型：整份作业题数；未扫描为 0 */
-    val questionCount: Int = 0,
-    /** 整份作业是否全部为选择题（只有全选择题才允许在 App 里交卷） */
-    val allChoice: Boolean = false,
-    /** 是否已经扫描过题型 */
-    val scanned: Boolean = false
+    val answerId: String = ""
 ) {
     /** 「未交」才是没做的作业；「待批阅」是已经交过了 */
     val unsubmitted: Boolean
@@ -64,12 +55,11 @@ data class HomeworkItem(
     val belowFull: Boolean
         get() = score.toDoubleOrNull()?.let { it < 100.0 } ?: false
 
-    /** 有选择题才值得显示（没有任何选择题的作业 App 里做不了） */
-    val hasChoice: Boolean
-        get() = if (scanned) choiceCount > 0 else true
-
     val key: String get() = "${course.key}:$workId"
 }
+
+/** 只在状态页给出的各题型数量与总题数一致时使用。 */
+data class HomeworkTypes(val total: Int, val choiceCount: Int)
 
 /**
  * 作业里的一道题。
@@ -88,15 +78,18 @@ data class HomeworkQuestion(
     val options: List<WorkOption> = emptyList(),
     /** 页面里这道题所在的下标（0 起，即 `input#index`），提交时要原样带回去 */
     val pageIndex: Int = 0,
-    /** `form#submitTest` 里的隐藏字段（不含答题字段），提交时原样带上 */
+    /** `form#submitTest` 的原始字段，包含服务器已暂存的选项。 */
     val formFields: Map<String, String> = emptyMap(),
-    /** 答题字段名：单选 `answer<qid>`，多选 `answers<qid>` */
-    val answerField: String = ""
+    /** 由当前页表单确定的答题字段名。 */
+    val answerField: String = "",
+    val answerId: String = "",
+    val pageUrl: String = ""
 ) {
     /** 选择题（单选 / 多选 / 判断）才能在这里作答 */
     val isChoice: Boolean get() = type == 0 || type == 1 || type == 3
 
     val isMulti: Boolean get() = type == 1
+    val isJudge: Boolean get() = type == WorkQuestion.TYPE_JUDGE
 
     /** 转成章节测验的题型：0 单选 / 1 多选 / 2 填空 / 3 判断 / 4 简答（题库/LLM 都用这套） */
     fun toWorkQuestion(): WorkQuestion =
@@ -105,6 +98,11 @@ data class HomeworkQuestion(
     /** 把 "A" / "AB" 这种答案翻译成选项正文，方便阅读 */
     fun prettyAnswer(value: String): String {
         val trimmed = value.trim()
+        if (isJudge) return when (trimmed.lowercase()) {
+            "true" -> "正确"
+            "false" -> "错误"
+            else -> options.firstOrNull { it.key == trimmed }?.text ?: trimmed
+        }
         if (trimmed.isEmpty()) return ""
         if (type != 0 && type != 1) return trimmed
         val keys = trimmed.uppercase().filter { it in 'A'..'Z' }.map { it.toString() }

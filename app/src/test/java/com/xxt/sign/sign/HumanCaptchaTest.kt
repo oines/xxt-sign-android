@@ -4,6 +4,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
 import java.util.Collections
@@ -23,6 +25,16 @@ class HumanCaptchaTest {
         aid = "1",
         reason = "服务端要求人机验证"
     )
+
+    @Test
+    fun interveningPhotoDoesNotResetTheCaptchaLimitForOneAccount() {
+        val first = SignFlow.Prompts()
+        assertTrue(first.begin(SignEngine.SignStatus.NEED_CAPTCHA))
+        assertTrue(first.begin(SignEngine.SignStatus.NEED_PHOTO))
+        assertFalse(first.begin(SignEngine.SignStatus.NEED_CAPTCHA))
+        assertFalse(first.begin(SignEngine.SignStatus.NEED_PHOTO))
+        assertTrue(SignFlow.Prompts().begin(SignEngine.SignStatus.NEED_CAPTCHA))
+    }
 
     @Test
     fun promptTitleNamesAccountAndActivity() {

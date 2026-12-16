@@ -14,7 +14,7 @@ import org.json.JSONObject
  *  - 会话失效时重新登录（密码登录 / 短信验证码登录）
  *  - 把最新 Cookie 写回 Account
  */
-class CxSession(val account: Account) {
+class CxSession(val account: Account, queryListener: okhttp3.EventListener? = null) {
 
     val jar = CxCookieJar().apply { restore(account.cookies) }
 
@@ -25,7 +25,11 @@ class CxSession(val account: Account) {
     )
 
     /** 该账号的 HTTP 客户端：带自己的 Cookie 与 UA */
-    val client: OkHttpClient = Http.withJar(jar, userAgent)
+    private fun queryClient(base: OkHttpClient, listener: okhttp3.EventListener?): OkHttpClient =
+        if (listener == null) base else base.newBuilder().eventListener(listener)
+            .callTimeout(8, java.util.concurrent.TimeUnit.SECONDS).build()
+
+    val client: OkHttpClient = queryClient(Http.withJar(jar, userAgent), queryListener)
 
     /**
      * 对应 H5 页原生桥 `CLIENT_DEVICE_FLAG` 的 flagInfo，提交签到时作为 `deviceCode` 发出去。
@@ -38,7 +42,7 @@ class CxSession(val account: Account) {
      * 刷课用的桌面 UA 客户端：与 [client] 共享同一个 CookieJar，
      * 但请求 mooc1 / mooc2-ans 的网页接口时用 PC 浏览器身份。
      */
-    val pcClient: OkHttpClient = Http.withJar(jar, Http.DESKTOP_UA, Http.PC_HEADERS)
+    val pcClient: OkHttpClient = queryClient(Http.withJar(jar, Http.DESKTOP_UA, Http.PC_HEADERS), queryListener)
 
     var uid: String = account.uid
         private set
@@ -56,40 +60,34 @@ class CxSession(val account: Account) {
 
     fun hasCookies(): Boolean = account.cookies.isNotBlank()
 
-    /** 会话是否仍然有效（便宜检查：账号管理页；失败不代表失效，见 [probeSession]） */
-    suspend fun checkSession(): Boolean = withContext(Dispatchers.IO) {
+    enum class Probe { VALID, EXPIRED, UNAVAILABLE }
+
+    // 网络异常和未知页面不能触发重新登录或改写账号状态。
+    private suspend fun probe(accountPage: Boolean): Probe = withContext(Dispatchers.IO) {
         try {
-            val b = client.get(URL_ACCOUNT_MANAGE).body
+            val response = client.get(if (accountPage) URL_ACCOUNT_MANAGE else PROBE_URL)
+            val body = response.body
             when {
-                b.isBlank() -> false
-                b.contains("messageName") -> true
-                looksLoggedOut(b) -> false
-                else -> jar.value("_uid").isNotBlank()
+                response.code == 401 -> Probe.EXPIRED
+                response.code !in 200..299 || body.isBlank() -> Probe.UNAVAILABLE
+                looksLoggedOut(body) -> Probe.EXPIRED
+                accountPage && body.contains("messageName") -> Probe.VALID
+                !accountPage && (body.contains("course") || body.contains("课程") || body.contains("folder")) -> Probe.VALID
+                else -> Probe.UNAVAILABLE
             }
-        } catch (e: Exception) {
-            false
+        } catch (_: java.io.IOException) {
+            Probe.UNAVAILABLE
         }
     }
 
-    /**
-     * 真请求探测会话：拉一次业务页面（课程/文件夹列表）。
-     *
-     * 为什么不能只看账号管理页：短信验证码登录（authType=sms）的账号，
-     * 那个页面本来就不渲染 messageName，cookie 明明有效也会被判成未登录。
-     * 这里直接看业务页：拿得到内容 = 登录有效；被踢到登录页/登录表单 = 失效。
-     */
-    suspend fun probeSession(): Boolean = withContext(Dispatchers.IO) {
-        if (!hasCookies()) return@withContext false
-        try {
-            val r = client.get(PROBE_URL)
-            val b = r.body
-            if (b.isBlank()) return@withContext false
-            if (looksLoggedOut(b)) return@withContext false
-            // 业务页特征：课程/文件夹/我的课程，至少有一样
-            b.contains("course") || b.contains("课程") || b.contains("folder")
-        } catch (e: Exception) {
-            false
-        }
+    suspend fun checkSession(): Boolean = sessionState() == Probe.VALID
+
+    suspend fun sessionState(): Probe {
+        if (!hasCookies() && jar.all().isEmpty()) return Probe.EXPIRED
+        val primary = probe(true)
+        if (primary == Probe.VALID) return primary
+        val secondary = probe(false)
+        return if (secondary == Probe.UNAVAILABLE) primary else secondary
     }
 
     /**

@@ -132,7 +132,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="18dp"
-                android:text="选择选项会记录在本页；点「暂存本题」只保存这道题，点「交卷」会先暂存已作答的题再正式提交。"
+                android:text="暂存全部会保存这份作业中已修改的答案。交卷前会再次确认。"
                 android:textColor="@color/muted"
                 android:textSize="11sp" />
         </LinearLayout>
@@ -184,7 +184,9 @@
             android:layout_height="wrap_content"
             android:layout_marginStart="6dp"
             android:layout_weight="1"
-            android:text="暂存" />
+            android:paddingStart="4dp"
+            android:paddingEnd="4dp"
+            android:text="暂存全部" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btnNext"

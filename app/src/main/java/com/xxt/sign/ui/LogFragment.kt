@@ -51,7 +51,7 @@ class LogFragment : Fragment() {
         binding.tvSignTraceHint.text = if (Settings.signTraceEnabled) {
             val path = SignTrace.traceFilePath().ifBlank { "（外部目录不可用，已退回私有目录）" }
             "已开启：写 $path\nadb shell cat \"$path\"\n" +
-                "Cookie / Authorization 不落盘；姓名、学号、设备码、地址已打码。读完记得关掉并「清空」。"
+                "仅记录请求摘要，隐藏坐标、照片和验证信息。点「清空」也会删除旧版抓包文件。"
         } else {
             "关闭：不写盘。遇到「签到环境异常」可临时打开，用 adb 读 trace 排查；" +
                 "Cookie / Authorization 不落盘，姓名、学号、设备码、地址会打码。"

@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
@@ -22,6 +23,10 @@ import androidx.fragment.app.Fragment
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.withResumed
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import android.os.SystemClock
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.journeyapps.barcodescanner.ScanContract
@@ -38,7 +43,6 @@ import com.xxt.sign.databinding.DialogCodeBinding
 import com.xxt.sign.databinding.DialogLocationBinding
 import com.xxt.sign.databinding.FragmentSignBinding
 import com.xxt.sign.net.CxApi
-import com.xxt.sign.net.CxSession
 import com.xxt.sign.net.QrImageDecoder
 import com.xxt.sign.net.QrPayload
 import com.xxt.sign.net.QrParser
@@ -47,7 +51,11 @@ import com.xxt.sign.sign.SignEngine
 import com.xxt.sign.sign.SignFlow
 import com.xxt.sign.sign.SignPlanner
 import com.xxt.sign.sign.SignPushService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -65,6 +73,7 @@ class SignFragment : Fragment() {
     private val b get() = _b!!
     private val adapter = StatusAdapter()
     private var running = false
+    private var detectionJob: Job? = null
     private var pendingLocationAction: (() -> Unit)? = null
 
     /** 程序化改「接收通知」开关时，不要触发真正的启停副作用 */
@@ -79,27 +88,8 @@ class SignFragment : Fragment() {
     /** 结果累积，供列表滚动展示 */
     private val results = mutableListOf<StatusItem>()
 
-    /** 等扫码的活动 */
-    private var pendingScanTarget: SignPlanner.Detected? = null
-
-    /** 等人工过验证码的挂起点。**一次只能有一个**，并且要能分辨结果是不是属于它 */
-    private class CaptchaWait(
-        val prompt: SignFlow.CaptchaPrompt,
-        val deferred: CompletableDeferred<String?>
-    )
-
-    private var pendingCaptcha: CaptchaWait? = null
-
-    private val captchaLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { res ->
-        val v = res.data?.getStringExtra(CaptchaActivity.RESULT_VALIDATE)
-        val wait = pendingCaptcha
-        pendingCaptcha = null
-        val ok = res.resultCode == android.app.Activity.RESULT_OK && !v.isNullOrBlank()
-        // 超时后自己已经撤掉的挂起点不会被后排的弹窗结果误伤
-        wait?.deferred?.complete(if (ok) v else null)
-    }
+    private val tabVisible = MutableStateFlow(false)
+    private var forceCourseRefresh = false
 
     private val locationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -110,52 +100,10 @@ class SignFragment : Fragment() {
         else toast("没有定位权限；可改用手动坐标")
     }
 
-    private val scanLauncher = registerForActivityResult(ScanContract()) { result ->
-        val text = result.contents
-        if (text.isNullOrBlank()) {
-            pendingScanTarget = null
-            // 区分「用户主动取消」和「扫不出来」：
-            // ScanContract 两种情况都回 null，但 resultCode 不同（CANCELED vs 正常返回空）。
-            showStatus("没有扫到二维码：请让取景框对准二维码、保持 10–20cm，或改用「从相册选择二维码」")
-            LogStore.add("[扫码] 相机扫码未返回内容（取景框内没识别到二维码）", false)
-        } else {
-            LogStore.add("[扫码] 识别到二维码（${text.length} 字符）：${text.take(80)}", true)
-            onQrContent(text)
-        }
-    }
-
-    private val cameraPermLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) launchScanner() else {
-            pendingScanTarget = null
-            showStatus("没有相机权限，无法扫码")
-        }
-    }
-
-    /** 相册里的二维码图：不用相机权限，选图后交给 ZXing 解 */
-    private val galleryQrPicker = registerForActivityResult(
-        ActivityResultContracts.GetContent()
-    ) { uri ->
-        if (uri == null) {
-            pendingScanTarget = null
-            showStatus("已取消选择图片")
-            return@registerForActivityResult
-        }
-        viewLifecycleOwner.lifecycleScope.launch {
-            showStatus("正在识别相册里的二维码…")
-            val text = withContext(Dispatchers.IO) {
-                runCatching { decodeQrFromUri(uri) }.getOrNull()
-            }
-            if (text.isNullOrBlank()) {
-                showStatus("图片里没有识别到二维码，换一张试试")
-            } else {
-                onQrContent(text)
-            }
-        }
-    }
-
-    /** 本轮检测出来、还没处理的活动列表 */
+    private var visiblePushAid: String? = null
+    private var notificationAid: String? = null
+    private var notificationOpenedAt = 0L
+    private var expirePushJob: Job? = null
 
 
     // ------------------------------------------------------------ 生命周期
@@ -166,6 +114,7 @@ class SignFragment : Fragment() {
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+        tabVisible.value = !isHidden
         b.recycler.layoutManager = LinearLayoutManager(requireContext())
         b.recycler.adapter = adapter
 
@@ -189,7 +138,10 @@ class SignFragment : Fragment() {
                 launch {
                     // 这里只当「有变化」的触发器用：卡片内容从 peekPending() 读，
                     // 已被用户处理掉的推送不会再冒出来
-                    ImPushManager.events.collect { refreshPushCard() }
+                    ImPushManager.events.collect { event ->
+                        if (event.receivedAt > notificationOpenedAt) notificationAid = null
+                        refreshPushCard()
+                    }
                 }
             }
         }
@@ -203,6 +155,22 @@ class SignFragment : Fragment() {
         reconnectPushIfNeeded()
     }
 
+    override fun onHiddenChanged(hidden: Boolean) {
+        super.onHiddenChanged(hidden)
+        tabVisible.value = !hidden
+        if (hidden) {
+            notificationAid = null
+            if (detectionJob?.isActive == true) {
+                detectionJob?.cancel()
+                showStatus("已离开签到页，请重新检测")
+            }
+        }
+        if (!hidden && _b != null) {
+            refreshHeader()
+            reconnectPushIfNeeded()
+        }
+    }
+
     /** 刷课账号换了 / 上次连失败了：回到签到页时顺手重连一次 */
     private fun reconnectPushIfNeeded() {
         if (!Settings.imPushEnabled || !isAdded) return
@@ -214,26 +182,18 @@ class SignFragment : Fragment() {
 
     override fun onDestroyView() {
         super.onDestroyView()
-        // 页面没了就别让挂起点悬着，得让等待方立刻拿到 null
-        pendingCaptcha?.deferred?.complete(null)
-        pendingCaptcha = null
         pendingLocationAction = null
+        tabVisible.value = false
+        expirePushJob?.cancel()
+        running = false
         _b = null
     }
 
     companion object {
-        /** 一次人工滑块最多等多久，超时只把当前账号标成「需人工」，不影响其它账号 */
-        private const val CAPTCHA_WAIT_MS = 180_000L
+        private const val INPUT_WAIT_MS = 180_000L
     }
 
-    private fun selectedAccounts(): List<Account> {
-        val all = AccountStore.accounts.value
-        val ids = Settings.signAccountIds
-        if (ids.isEmpty()) return all
-        val picked = all.filter { it.id in ids }
-        // 选中的账号全被删了 → 退回全部，否则按钮会变成「什么都没发生」
-        return picked.ifEmpty { all }
-    }
+    private fun selectedAccounts(): List<Account> = SignPlanner.selectedAccounts()
 
     /**
      * 账号多选。
@@ -242,6 +202,7 @@ class SignFragment : Fragment() {
      * 「全选」= 清空选择集合（等于老的「所有账号」）。
      */
     private fun showAccountPicker() {
+        if (running) return toast("请等待本次操作完成")
         val all = AccountStore.accounts.value
         if (all.isEmpty()) return showStatus("还没有添加账号")
 
@@ -281,42 +242,48 @@ class SignFragment : Fragment() {
         }
     }
 
-    private fun doSignAll() {
+    private fun doSignAll(requestedAid: String? = null) {
         val accounts = selectedAccounts()
-        if (accounts.isEmpty()) return showStatus("还没有添加账号")
+        if (accounts.isEmpty()) return showStatus("没有可用的已选账号，请重新选择账号")
         if (running) return toast("上一个任务还在跑")
-
+        val filter = Settings.courseFilter
         running = true
         b.progress.visibility = View.VISIBLE
+        b.btnSignAll.text = "检测签到"
         adapter.clear()
         results.clear()
-        showStatus(if (accounts.size == 1) "正在检测 ${accounts.first().display} 的签到…"
-        else "正在检测 ${accounts.size} 个账号的签到…")
-
-        viewLifecycleOwner.lifecycleScope.launch {
-            try {
-                val detected = SignPlanner.detect(accounts, Settings.courseFilter) { showStatus(it) }
-                running = false
-                b.progress.visibility = View.GONE
-
-                when {
-                    detected.isEmpty() -> {
-                        showStatus("没有检测到进行中的签到 / 签退")
-                        toast("没有进行中的签到")
-                    }
-
-                                        else -> {
-                        val task = detected.first()
-                        if (detected.size > 1) showStatus("检测到 ${detected.size} 个活动，按首个活动统一处理：${task.title}")
-                        else showStatus("已检测到活动：${task.title}")
-                        handlePicked(task)
-                    }
-                }
+        showStatus("正在检测 ${accounts.size} 个账号的签到…")
+        detectionJob = viewLifecycleOwner.lifecycleScope.launch {
+            val result = try {
+                SignPlanner.detect(accounts, filter, forceCourses = forceCourseRefresh || requestedAid != null, requestedAid = requestedAid)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                showStatus("检测失败：${e.message}，请重试")
+                b.btnSignAll.text = "重新检测"
+                return@launch
+            } finally {
                 running = false
-                b.progress.visibility = View.GONE
-                showStatus("检测出错：${e.message}")
+                _b?.progress?.visibility = View.GONE
             }
+            val task = result.task
+            forceCourseRefresh = task == null
+            if (!isResumed || isHidden) {
+                showStatus("签到页不在前台，请重新检测")
+            } else if (filter != Settings.courseFilter || accounts.map { it.id }.toSet() != selectedAccounts().map { it.id }.toSet()) {
+                showStatus("账号或课堂范围已变化，请重新检测")
+            } else if (task != null) {
+                showStatus("已检测到活动：${task.title}")
+                handlePicked(task)
+                return@launch
+            } else if (result.failed > 0 || result.timedOut) {
+                val scope = if (result.checked > 0) "部分查询失败" else "全部查询失败"
+                val why = if (result.timedOut) "检测超时" else "请检查网络或账号登录状态"
+                showStatus("$scope：$why，未确认是否有签到。点击重新检测。")
+            } else {
+                showStatus(if (requestedAid == null) "当前课堂范围内没有进行中的签到或签退" else "没有查到这条推送对应的进行中活动")
+            }
+            b.btnSignAll.text = "重新检测"
         }
     }
 
@@ -326,16 +293,7 @@ class SignFragment : Fragment() {
 
             SignPlanner.Requirement.SIGN_CODE -> promptSignCode(d)
             SignPlanner.Requirement.LOCATION -> promptLocation(d)
-            SignPlanner.Requirement.PHOTO -> {
-                val message = "此活动要求本人现场拍照；请在学习通完成，本次未提交。"
-                showStatus(message)
-                results.add(StatusItem(d.title, message, false))
-                adapter.submit(results.toList())
-            }
-
-            SignPlanner.Requirement.NONE -> {
-                executePlan(d, null, null)
-            }
+            SignPlanner.Requirement.PHOTO, SignPlanner.Requirement.NONE -> executePlan(d, null, null)
         }
     }
 
@@ -393,67 +351,57 @@ class SignFragment : Fragment() {
         showLocationDialog { executePlan(d, null, null) }
     }
 
-    private fun onQrContent(text: String) {
-        val payload = QrParser.parse(text)
-        if (!payload.usable) {
-            pendingScanTarget = null
-            showStatus("二维码内容无法识别，请重新扫描签到二维码")
-            return
-        }
-        val target = pendingScanTarget
-        pendingScanTarget = null
-        if (target == null) {
-            showStatus("请先点击“检测签到”，再扫描对应活动的二维码")
-            return
-        }
-        if (!payload.aid.isNullOrBlank() && payload.aid != target.aid) {
-            showStatus("二维码对应的活动与已检测活动不一致，请重新检测后再扫")
-            return
-        }
-        executePlan(target, payload, null)
-    }
-
     private fun requestQrInput(target: SignPlanner.Detected) {
-        pendingScanTarget = target
         MaterialAlertDialogBuilder(requireContext())
             .setTitle("提供签到二维码 · ${target.title}")
             .setItems(arrayOf("打开相机扫码", "从相册选择二维码")) { _, which ->
-                when (which) {
-                    0 -> startCameraScan()
-                    1 -> galleryQrPicker.launch("image/*")
-                    else -> pendingScanTarget = null
-                }
+                readQr(target, camera = which == 0)
             }
-            .setNegativeButton("取消") { _, _ -> pendingScanTarget = null }
+            .setNegativeButton("取消", null)
             .show()
     }
 
-    private fun startCameraScan() {
-        val granted = ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
-        if (granted) launchScanner() else cameraPermLauncher.launch(Manifest.permission.CAMERA)
-    }
-
-    private fun launchScanner() {
-        scanLauncher.launch(
-            ScanOptions()
-                // 只扫二维码。别加一维码格式：会让 ZXing 的扫描线走错分支，暗光下更难识别。
-                .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                .setPrompt("对准教室大屏上的签到二维码，尽量让二维码占满取景框")
-                .setBeepEnabled(false)
-                // 关掉方向锁定，交给自定义的 QrCaptureActivity 处理竖屏
-                .setOrientationLocked(false)
-                // 后置主摄（多摄机型必须显式指定）
-                .setCameraId(0)
-                // 扫完立刻返回
-                .setBarcodeImageEnabled(false)
-                // **关键**：用我们自己的扫码页。
-                // 默认的 zxing CaptureActivity 是「单次对焦」，举着手机扫几米外的大屏时
-                // 对焦很容易停在近处，画面看着清楚其实整片都是虚的 —— 表现就是
-                // 「相机有画面、二维码对准了，但怎么都扫不上」。
-                // QrCaptureActivity 里改成了连续对焦 + 条码场景模式 + 中心测光。
-                .setCaptureActivity(QrCaptureActivity::class.java)
-        )
+    /** 请求目标只存在于本次协程。相机与相册均使用独立回调，解码完成前禁止发起新检测。 */
+    private fun readQr(target: SignPlanner.Detected, camera: Boolean) {
+        if (running) return toast("请等待当前操作完成")
+        running = true
+        b.progress.visibility = View.VISIBLE
+        viewLifecycleOwner.lifecycleScope.launch {
+            val scannedAt: Long
+            val payload: QrPayload
+            try {
+                val text = if (camera) {
+                    if (ContextCompat.checkSelfPermission(requireContext(), Manifest.permission.CAMERA) !=
+                        PackageManager.PERMISSION_GRANTED &&
+                        awaitInput(ActivityResultContracts.RequestPermission()) { Manifest.permission.CAMERA } != true) {
+                        return@launch showStatus("没有相机权限，可以从相册选择二维码")
+                    }
+                    awaitInput(ScanContract()) {
+                        ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                            .setPrompt("对准教室大屏上的签到二维码，尽量让二维码占满取景框")
+                            .setBeepEnabled(false).setOrientationLocked(false).setCameraId(0)
+                            .setBarcodeImageEnabled(false).setCaptureActivity(QrCaptureActivity::class.java)
+                    }?.contents
+                } else {
+                    val uri = awaitInput(ActivityResultContracts.GetContent()) { "image/*" }
+                        ?: return@launch showStatus("已取消选择图片或等待超时")
+                    showStatus("正在识别相册里的二维码…")
+                    withContext(Dispatchers.IO) { runCatching { decodeQrFromUri(uri) }.getOrNull() }
+                }
+                if (text.isNullOrBlank()) return@launch showStatus("未取得二维码，请重新扫码或换一张图片")
+                scannedAt = SystemClock.elapsedRealtime()
+                payload = QrParser.parse(text)
+                if (!payload.usable) return@launch showStatus("二维码内容无法识别，请重新扫描签到二维码")
+                if (!payload.aid.isNullOrBlank() && payload.aid != target.aid) {
+                    return@launch showStatus("二维码与所选活动不一致，请确认课堂范围后重新检测")
+                }
+                if (!awaitForeground()) return@launch showStatus("操作已超时，请重新扫码")
+            } finally {
+                running = false
+                _b?.progress?.visibility = View.GONE
+            }
+            executePlan(target, payload, null, scannedAt)
+        }
     }
 
     /**
@@ -496,11 +444,13 @@ class SignFragment : Fragment() {
     private fun executePlan(
         d: SignPlanner.Detected,
         qr: QrPayload?,
-        signCode: String?
+        signCode: String?,
+        scannedAt: Long = 0L
     ) {
-        // 只签本次选中的账号。SignPlanner.execute 内部还会按 d.accountIds 再过滤一次，
-        // 这里先传全量账号列表也不会把没选中的签上——但传选中集合更清晰、日志也少。
+        if (d.fromPush && ImPushManager.peekPending(d.aid) == null) return showStatus("推送已过期，请重新检测")
+        if (!d.inScope(Settings.courseFilter)) return showStatus("课堂范围已变化，请重新检测")
         val accounts = selectedAccounts()
+        if (!d.matches(accounts)) return showStatus("勾选账号已改变，本次未提交，请重新检测")
         if (running) return toast("上一个任务还在跑")
         running = true
         b.progress.visibility = View.VISIBLE
@@ -514,32 +464,33 @@ class SignFragment : Fragment() {
                     target = d,
                     accounts = accounts,
                     qr = qr,
+                    scannedAt = scannedAt,
                     signCode = signCode,
-                    // 回调必须切主线程：execute 内部为了抢 10 秒二维码窗口改成了并发，
-                    // onProgress/onResult 会在 Dispatchers.IO 工作线程上被调用，
-                    // 直接更新 View 会抛
-                    //   "Only the original thread that created a view hierarchy can touch its views"
-                    onProgress = { msg ->
-                        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.Main) { showStatus(msg) }
-                    },
+                    onProgress = ::showStatus,
                     onResult = { o ->
-                        viewLifecycleOwner.lifecycleScope.launch(Dispatchers.Main) {
-                            results.add(StatusItem(o.title, o.detail, o.ok))
-                            adapter.submit(results.toList())
-                            context?.let { ctx ->
-                                SignRecordStore.add(ctx, SignRecord(o.title, System.currentTimeMillis(), o.ok, if (o.ok) "" else o.detail))
-                            }
+                        results.add(StatusItem("${o.title} · ${o.status.label}", o.detail, o.ok,
+                            uncertain = o.status == SignEngine.SignStatus.UNKNOWN))
+                        adapter.submit(results.toList())
+                        context?.let { ctx ->
+                            SignRecordStore.add(ctx, SignRecord(o.title, System.currentTimeMillis(), o.ok, o.detail, o.status.label))
                         }
                     },
-                    askHuman = { p -> askHumanCaptcha(p) }
+                    askHuman = { p -> askHumanCaptcha(p) },
+                    askPhoto = { p -> askImage(p) },
+                    askFace = { p -> askImage(p) }
                 )
-                val ok = rs.count { it.ok }
-                showStatus("完成：成功 $ok / ${rs.size}（${d.title}）")
+                if (rs.isNotEmpty() && rs.all { it.ok } && (d.fromPush || ImPushManager.peekPending(d.aid)?.detected?.matches(accounts) == true)) {
+                    consumePush(d.aid)
+                    refreshPushCard()
+                }
+                showStatus("${SignPlanner.summary(rs)}（${d.title}）")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 showStatus("出错：${e.message}")
             } finally {
                 running = false
-                b.progress.visibility = View.GONE
+                _b?.progress?.visibility = View.GONE
             }
         }
     }
@@ -730,7 +681,6 @@ class SignFragment : Fragment() {
                 }
                 Settings.useCurrentLocation = selectedUseCurrent
                 Settings.systemCoordSource = selectedSystemSource
-                LocationHelper.invalidateBd09Cache()
                 dialog.dismiss()
                 refreshHeader()
                 showStatus(
@@ -956,8 +906,7 @@ class SignFragment : Fragment() {
             notes.forEach { append('\n').append(it) }
         }
         LogStore.add(
-            "[定位] 获取当前坐标并填入：原始 ${LocationHelper.formatCoord(bd.rawLat)},${LocationHelper.formatCoord(bd.rawLon)}" +
-                " → BD-09 ${bd.latText},${bd.lonText}（$src · ${bd.provider} · 精度 ${bd.accuracy}m · ${bd.note}）",
+            "[定位] 获取当前位置成功（$src · ${bd.provider} · 精度 ${bd.accuracy}m）",
             true
         )
         toast("已填入当前坐标（BD-09）")
@@ -1073,80 +1022,129 @@ class SignFragment : Fragment() {
     }
 
     private fun showCoursePicker() {
-        val accounts = AccountStore.accounts.value
-        if (accounts.isEmpty()) return showStatus("还没有添加账号")
-        showStatus("正在拉取课程列表…")
+        if (running) return toast("请等待当前操作完成")
+        val accounts = selectedAccounts()
+        if (accounts.isEmpty()) return showStatus("请先选择可用的签到账号")
+        val ids = accounts.map { it.id }.toSet()
+        showStatus("正在读取已选账号的课堂…")
+        running = true
+        b.progress.visibility = View.VISIBLE
         viewLifecycleOwner.lifecycleScope.launch {
-            b.progress.visibility = View.VISIBLE
-            val courses = withContext(Dispatchers.IO) {
-                val acc = accounts.first().copy()
-                val s = CxSession(acc)
-                if (!s.hasCookies() || !s.checkSession()) {
-                    if (s.login().isNotEmpty()) return@withContext emptyList()
-                }
-                AccountStore.upsert(acc)
-                runCatching { CxApi(s).getCourses() }.getOrDefault(emptyList())
+            val lists = try {
+                accounts.map { acc ->
+                    async(Dispatchers.IO) {
+                        try {
+                            val (session, _) = SignEngine.prepareSignAccount(acc)
+                            session?.let { CxApi(it).catalog(force = true) }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) { null }
+                    }
+                }.awaitAll()
+            } finally {
+                running = false
+                _b?.progress?.visibility = View.GONE
             }
-            b.progress.visibility = View.GONE
-            if (courses.isEmpty()) return@launch showStatus("没拉到课程（会话可能已失效）")
-
+            if (isHidden || !isResumed) return@launch
+            if (ids != selectedAccounts().map { it.id }.toSet()) return@launch showStatus("账号已变化，请重新选择课堂")
+            val courses = lists.filterNotNull().flatMap { it.courses }.distinctBy { it.key }
+            val failures = lists.count { it?.complete != true }
+            if (courses.isEmpty()) {
+                val why = if (failures > 0) "课堂读取不完整，可重新读取或切换到全部课堂" else "已选账号暂无课堂"
+                showStatus(why)
+                MaterialAlertDialogBuilder(requireContext()).setMessage(why)
+                    .setPositiveButton("重新读取") { _, _ -> showCoursePicker() }
+                    .setNeutralButton("全部课堂") { _, _ -> resetCourseFilter() }
+                    .setNegativeButton("取消", null).show()
+                return@launch
+            }
+            val previous = Settings.courseFilter
+            val names = Settings.courseNames
+            showStatus(if (failures > 0) "只读取了部分课堂，未读取的原选择会保留" else "已读取 ${courses.size} 个课堂")
             val keys = courses.map { "${it.courseId}:${it.classId}" }
-            val labels = courses.map { c -> "${c.name.ifBlank { "未命名课程" }}  ·  ${c.courseId}" }.toTypedArray()
-            val checked = BooleanArray(courses.size) { keys[it] in Settings.courseFilter }
+            val labels = courses.map { "${it.name.ifBlank { it.courseId }} · 班级 ${it.classId}" }.toTypedArray()
+            val checked = BooleanArray(courses.size) { keys[it] in previous }
 
             MaterialAlertDialogBuilder(requireContext())
-                .setTitle("选择要签到的课堂（都不勾 = 全部）")
+                .setTitle(if (failures > 0) "仅显示已读取课堂，保留其他选择" else "选择要签到的课堂（都不勾 = 全部）")
                 .setMultiChoiceItems(labels, checked) { _, which, isChecked -> checked[which] = isChecked }
                 .setPositiveButton("保存") { _, _ ->
-                    val sel = keys.filterIndexed { i, _ -> checked[i] }.toSet()
+                    val retained = if (failures > 0) previous - keys.toSet() else emptySet()
+                    val sel = keys.filterIndexed { i, _ -> checked[i] }.toSet() + retained
                     Settings.courseFilter = sel
-                    Settings.courseNames = courses
+                    Settings.courseNames = names.filterKeys { it in retained } + courses
                         .mapIndexed { i, c -> keys[i] to c.name.ifBlank { c.courseId } }
                         .filter { it.first in sel }
                         .toMap()
                     refreshHeader()
                     showStatus(if (sel.isEmpty()) "已选：全部课程" else "已选 ${sel.size} 个课堂")
                 }
-                .setNeutralButton("全部课程") { _, _ ->
-                    Settings.courseFilter = emptySet()
-                    Settings.courseNames = emptyMap()
-                    refreshHeader()
-                    showStatus("已选：全部课程")
-                }
+                .setNeutralButton("全部课堂") { _, _ -> resetCourseFilter() }
                 .setNegativeButton("取消", null)
                 .show()
         }
     }
 
-    /**
-     * 弹人工滑块并等结果。
-     *
-     * 调用方（[SignPlanner]）已经把多个账号的验证码排成队列，一次只会进来一个；
-     * 这里再自己守一道：超时/取消就把挂起点撤掉，避免迟到的页面结果发给下一个账号。
-     */
+    private fun resetCourseFilter() {
+        Settings.courseFilter = emptySet()
+        Settings.courseNames = emptyMap()
+        forceCourseRefresh = true
+        refreshHeader()
+        showStatus("已选全部课堂")
+    }
+
+    private suspend fun awaitForeground(): Boolean = withTimeoutOrNull(INPUT_WAIT_MS) {
+        while (true) {
+            tabVisible.first { it }
+            if (viewLifecycleOwner.lifecycle.withResumed { !isHidden }) break
+        }
+        true
+    } == true
+
+    /** 每次调用独立注册，超时、取消和页面销毁时解绑。旧页面的返回值不能进入后续请求。 */
+    private suspend fun <I, O> awaitInput(contract: ActivityResultContract<I, O>, input: () -> I): O? =
+        withContext(Dispatchers.Main.immediate) {
+            if (!isAdded || _b == null || !awaitForeground()) return@withContext null
+            val result = CompletableDeferred<O>()
+            val launcher = requireActivity().activityResultRegistry.register(
+                "sign-input-${java.util.UUID.randomUUID()}", contract
+            ) { result.complete(it) }
+            try {
+                launcher.launch(input())
+                withTimeoutOrNull(INPUT_WAIT_MS) { result.await() }
+            } catch (e: android.content.ActivityNotFoundException) {
+                toast("未找到可以处理该操作的应用")
+                null
+            } finally {
+                launcher.unregister()
+                result.cancel()
+            }
+        }
+
     private suspend fun askHumanCaptcha(p: SignFlow.CaptchaPrompt): String? {
-        if (!isAdded) return null
-        val d = CompletableDeferred<String?>()
-        val wait = CaptchaWait(p, d)
-        pendingCaptcha = wait
-        showStatus("${p.title} 需要人机验证，请滑动拼图")
-        withContext(Dispatchers.Main) {
-            captchaLauncher.launch(
-                CaptchaActivity.intent(
-                    requireContext(), p.accountId,
-                    CaptchaActivity.CAPTCHA_SIGN, CaptchaActivity.TYPE_SLIDE,
-                    "${p.reason}，请完成拼图后继续签到",
-                    title = p.title
-                )
+        val res = awaitInput(ActivityResultContracts.StartActivityForResult()) {
+            CaptchaActivity.intent(
+                requireContext(), p.accountId, CaptchaActivity.CAPTCHA_SIGN, CaptchaActivity.TYPE_SLIDE,
+                "${p.reason}，请完成拼图后继续签到", title = p.title,
+                deadline = android.os.SystemClock.elapsedRealtime() + INPUT_WAIT_MS
             )
         }
-        val v = withTimeoutOrNull(CAPTCHA_WAIT_MS) { d.await() }
-        if (pendingCaptcha === wait) pendingCaptcha = null
-        if (v.isNullOrBlank()) {
-            showStatus("${p.title} 人机验证未完成，这个账号先跳过")
-            LogStore.add("[人机验证] ${p.title} 未完成，标记为需人工", false)
+        return res?.takeIf { it.resultCode == android.app.Activity.RESULT_OK }
+            ?.data?.getStringExtra(CaptchaActivity.RESULT_VALIDATE)?.takeIf { it.isNotBlank() }
+    }
+
+    private suspend fun askImage(p: SignFlow.ImagePrompt): ByteArray? {
+        val what = if (p.forFace) "人脸照片" else "签到照片"
+        showStatus("${p.title} 请选择$what")
+        val uri = awaitInput(ActivityResultContracts.GetContent()) { "image/*" } ?: return null
+        val resolver = context?.contentResolver ?: return null
+        val bytes = withContext(Dispatchers.IO) {
+            runCatching { SignImage.readJpeg(resolver, uri) }.getOrNull()
         }
-        return v
+        if (bytes == null || bytes.isEmpty()) {
+            throw com.xxt.sign.net.SignReadError("无法读取$what，请换用清晰的常规图片")
+        }
+        return bytes
     }
 
     private fun locSummary(): String = when {
@@ -1253,12 +1251,19 @@ class SignFragment : Fragment() {
     /** 推送卡片：只读 [ImPushManager.peekPending]，用户处理掉就自然消失 */
     private fun refreshPushCard() {
         val binding = _b ?: return
-        val ev = ImPushManager.peekPending()
+        expirePushJob?.cancel()
+        val ev = ImPushManager.peekPending(notificationAid)
+        visiblePushAid = ev?.detected?.aid
         if (ev == null) {
             binding.cardPush.visibility = View.GONE
             return
         }
         val d = ev.detected
+        expirePushJob = viewLifecycleOwner.lifecycleScope.launch {
+            delay((ev.receivedAt + ImPushManager.MAX_MSG_AGE_MS - System.currentTimeMillis()).coerceAtLeast(1))
+            notificationAid = null
+            refreshPushCard()
+        }
         binding.cardPush.visibility = View.VISIBLE
         binding.tvPushTitle.text =
             (if (d.isSignOut) "新签退 · " else "新签到 · ") + d.courseName
@@ -1271,31 +1276,53 @@ class SignFragment : Fragment() {
             if (ev.notice.subTitle.isNotBlank()) append(" · ").append(ev.notice.subTitle)
         }
         val names = d.accountNames
+        val matched = d.matches(selectedAccounts()) && d.inScope(Settings.courseFilter)
+        binding.btnPushSign.text = if (d.otherId < 0) "重新检测" else if (d.isSignOut) "立即签退" else "立即签到"
+        binding.btnPushSign.isEnabled = matched
         binding.tvPushTargets.text = when {
             names.isEmpty() -> "还没有可签到的账号"
+            !matched -> "账号或课堂已变化，请重新检测签到"
             names.size <= 3 -> "将对 ${names.joinToString("、")} 执行"
             else -> "将对 ${names.take(3).joinToString("、")} 等 ${names.size} 个账号执行"
         }
     }
 
     private fun signFromPushCard() {
-        val ev = ImPushManager.peekPending() ?: return
-        // 这里才消费：在此之前（旋转、切 Tab）卡片都还能回来
-        ImPushManager.consumePending(ev.detected.aid)
-        refreshPushCard()
+        if (running) return toast("请等待当前操作完成")
+        val aid = visiblePushAid ?: return
+        val ev = ImPushManager.peekPending(aid)
+        if (ev == null || !ev.detected.matches(selectedAccounts()) || !ev.detected.inScope(Settings.courseFilter)) {
+            if (ev == null) notificationAid = null
+            refreshPushCard()
+            return showStatus("推送已过期或账号、课堂已变化，请重新检测签到")
+        }
+        if (ev.detected.otherId < 0) return doSignAll(aid)
+        // 成功或明确忽略后再移除。取消输入、识别失败与待核实均保留原卡片。
         showStatus("推送触发：${ev.detected.title}")
         handlePicked(ev.detected)
     }
 
     private fun dismissPushCard() {
-        ImPushManager.clearPending()
+        consumePush(visiblePushAid ?: return)
         refreshPushCard()
         showStatus("已忽略这次推送")
     }
 
+    private fun consumePush(aid: String) {
+        ImPushManager.consumePending(aid)
+        SignPushService.cancelAlert(requireContext(), aid)
+        notificationAid = null
+    }
+
     /** 从通知点进来时刷新一次卡片（MainActivity 在 onNewIntent 里调） */
-    fun onPushIntentArrived() {
+    fun onPushIntentArrived(aid: String) {
+        notificationOpenedAt = System.currentTimeMillis()
+        notificationAid = aid
         refreshPushCard()
+        if (visiblePushAid == null) {
+            notificationAid = null
+            showStatus("这条推送已过期或已处理，请重新检测签到")
+        }
         refreshImPushUi()
     }
 
@@ -1303,10 +1330,7 @@ class SignFragment : Fragment() {
         _b?.tvStatus?.text = text
     }
 
-    /**
-     * 诊断：直接跑一遍自动解验证码。
-     * 验证码服务与具体活动无关，所以不需要有进行中的签到也能测。
-     */
+
 }
 
 /** 一行输入框的 MaterialDialog 小封装 */

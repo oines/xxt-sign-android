@@ -18,7 +18,7 @@ import org.jsoup.nodes.Element
  *    题干在 `div.timuStyle`（可能带 `div.ans-cc`）；
  *    题型标题在 `h2.titType`（如「7. 多选题」）；
  *    题型码在 `input[name=type<qid>] value`（0 单选 / 1 多选 / 4 简答 / 8 其它）；
- *    选项统一取 `span[orichoice]`（单选 `span.choose`、多选 `span.dxcheck`），
+ *    单选、多选取 `span[orichoice]`，判断题还可能使用单选框或正误图标，
  *    选项正文在同 id 的 `div.centerSpan`，退化为 `aria-label`（「选项A.xxx」）；
  *    当前题号在 `input#index`（0 起），题数在 `<b>N/M</b>`；单题作业没有这个标记。
  *
@@ -30,13 +30,16 @@ object HomeworkParser {
     private val OPTION_PREFIX = Regex("^\\s*选项\\s*[A-Za-z]?\\s*[.、．:：]?\\s*")
     private val FRACTION = Regex("(\\d+)\\s*/\\s*(\\d+)")
     private val DO_HOMEWORK = Regex("(/work/phone/doHomeWork\\?[^\"'\\s<>]+)")
+    private val TYPE_COUNT = Regex("(.+?)(\\d+)道")
 
     // ------------------------------------------------------------ 列表
 
     /** 解析一页作业列表；[course] 用来给每条打上课程上下文 */
-    fun parseList(html: String, course: HomeworkCourse): List<HomeworkItem> {
-        val doc = Jsoup.parse(html)
-        return doc.select("li[data1]").mapNotNull { li ->
+    fun parseList(html: String, course: HomeworkCourse): List<HomeworkItem> =
+        parseList(Jsoup.parse(html), course)
+
+    private fun parseList(doc: Document, course: HomeworkCourse): List<HomeworkItem> =
+        doc.select("li[data1]").mapNotNull { li ->
             val workId = li.attr("data1").trim()
             if (workId.isBlank() || !workId.all { it.isDigit() }) return@mapNotNull null
             val text = li.select("p").firstOrNull()?.text()?.trim().orEmpty()
@@ -51,15 +54,30 @@ object HomeworkParser {
                 deadline = deadline
             )
         }
+
+    data class ListPage(val items: List<HomeworkItem>, val pages: Int?)
+
+    /** 首页带分页信息，后续页可能只是追加到列表的 HTML 片段。 */
+    fun listPage(html: String, course: HomeworkCourse, page: Int): ListPage {
+        val doc = Jsoup.parse(html)
+        val current = doc.selectFirst("input#pageNum")?.attr("value")
+        check(current == null || current.toIntOrNull() == page) { "作业页码不匹配" }
+        val items = parseList(doc, course)
+        val empty = page == 1 && doc.select(".empty").any { it.text().contains("暂无作业") }
+        check((items.isNotEmpty() || empty) && items.size == doc.select("li[data1]").size &&
+            items.none { it.status.isBlank() }) { "没有识别到完整的作业列表" }
+        val pages = pageCount(doc, html)
+        check(page != 1 || pages != null || empty) { "未识别作业总页数" }
+        return ListPage(items, pages)
     }
 
-    /** 列表分页总数（页面里 `input#totalPage` 或 answer 里的 `totalPage`） */
-    fun totalPages(html: String): Int {
-        val doc = Jsoup.parse(html)
+    fun totalPages(html: String): Int = pageCount(Jsoup.parse(html), html) ?: 1
+
+    private fun pageCount(doc: Document, html: String): Int? {
         val raw = doc.selectFirst("input#totalPage")?.attr("value")
             ?: Regex("\"totalPage\"\\s*:\\s*\"?(\\d+)").find(html)?.groupValues?.get(1)
-            ?: return 1
-        return raw.toIntOrNull()?.coerceAtLeast(1) ?: 1
+            ?: return null
+        return raw.toIntOrNull()?.coerceAtLeast(1)
     }
 
     // ------------------------------------------------------------ 详情
@@ -68,6 +86,26 @@ object HomeworkParser {
     fun doHomeWorkUrl(html: String): String? {
         val m = DO_HOMEWORK.find(html) ?: return null
         return m.groupValues[1].replace("&amp;", "&")
+    }
+
+    /** 例如「共包含10道题目，其中单选题6道，判断题4道。」不完整的摘要不能用来隐藏作业。 */
+    fun questionTypes(doc: Document): HomeworkTypes? {
+        val summary = doc.selectFirst(".zwork_info p")?.text()?.replace(Regex("\\s+"), "") ?: return null
+        val total = Regex("共包含(\\d+)道题").find(summary)?.groupValues?.get(1)?.toIntOrNull() ?: return null
+        if (total <= 0) return null
+        var count = 0
+        var choices = 0
+        for (entry in summary.substringAfter("其中", "").trimEnd('。', '.').split('，', ',', '、')) {
+            val match = TYPE_COUNT.matchEntire(entry) ?: return null
+            val name = match.groupValues[1]
+            val amount = match.groupValues[2].toIntOrNull() ?: return null
+            when (typeCodeOf(name)) {
+                0, 1, 3 -> choices += amount
+                4 -> if (name !in setOf("简答题", "论述题", "其它", "其他")) return null
+            }
+            count += amount
+        }
+        return if (count == total) HomeworkTypes(total, choices) else null
     }
 
     /**
@@ -86,13 +124,23 @@ object HomeworkParser {
         if (qid.isBlank()) return null
 
         val total = parseTotal(doc)
-        val rawIndex = doc.selectFirst("input#index")?.attr("value")?.toIntOrNull() ?: index
+        val fields = parseFormFields(doc)
+        val rawIndex = fields["index"]?.toIntOrNull()
+            ?: doc.selectFirst("input#index")?.attr("value")?.toIntOrNull() ?: index
         val number = (rawIndex + 1).coerceAtLeast(1).let { if (total > 1) it.coerceAtMost(total) else 1 }
 
         val typeName = parseTypeName(box, doc).ifBlank { "题目" }
-        val type = doc.selectFirst("input[name=type$qid]")?.attr("value")?.toIntOrNull()
-            ?.let(::normalizeType)
-            ?: typeCodeOf(typeName)
+        val rawType = doc.selectFirst("input[name=type$qid]")?.attr("value")?.toIntOrNull()
+        val namedType = typeCodeOf(typeName)
+        val type = when {
+            namedType == WorkQuestion.TYPE_JUDGE -> namedType
+            rawType != null -> normalizeType(rawType)
+            else -> namedType
+        }
+        val answerField = parseAnswerField(doc, qid)
+        val record = validAnswerId(fields["workRelationAnswerId"]).ifEmpty {
+            validAnswerId(doc.selectFirst("input#answerId")?.attr("value"))
+        }
 
         return HomeworkQuestion(
             workId = workId,
@@ -102,10 +150,11 @@ object HomeworkParser {
             type = type,
             typeName = typeName,
             stem = parseStem(box),
-            options = parseOptions(box),
+            options = if (type == WorkQuestion.TYPE_JUDGE) judgeOptions(box, answerField) else parseOptions(box),
             pageIndex = rawIndex,
-            formFields = parseFormFields(doc),
-            answerField = parseAnswerField(doc, qid)
+            formFields = fields,
+            answerField = answerField,
+            answerId = record
         )
     }
 
@@ -136,11 +185,11 @@ object HomeworkParser {
 
     /** 选择题的答题字段：单选 `answer<qid>`，多选 `answers<qid>` */
     fun parseAnswerField(doc: Document, qid: String): String {
-        val multi = doc.selectFirst("input[name=answers$qid]")
-        if (multi != null) return "answers$qid"
-        val single = doc.selectFirst("input[name=answer$qid]")
-        if (single != null) return "answer$qid"
-        return ""
+        val form = doc.selectFirst("form#submitTest") ?: doc
+        if (form.selectFirst("input[name=answers$qid]") != null) return "answers$qid"
+        if (form.selectFirst("input[name=answer$qid]") != null) return "answer$qid"
+        return form.select("input.answerInput[name], input[type=radio][name]")
+            .map { it.attr("name") }.distinct().singleOrNull().orEmpty()
     }
 
     private fun parseTotal(doc: Document): Int {
@@ -150,7 +199,7 @@ object HomeworkParser {
             ?: return 1
         val m = FRACTION.find(b.text()) ?: return 1
         val total = m.groupValues[2].toIntOrNull() ?: return 1
-        return if (total in 1..200) total else 1
+        return total.coerceAtLeast(1)
     }
 
     private fun parseTypeName(box: Element, doc: Document): String {
@@ -167,6 +216,32 @@ object HomeworkParser {
         val clone = el.clone()
         clone.select("script, style, input, textarea, select, span.focusSpan").remove()
         return clone.text().trim()
+    }
+
+    /** 判断题的显示文字和提交值分开处理。页面有明确的取值时按原值回传。 */
+    private fun judgeOptions(box: Element, answerField: String): List<WorkOption> {
+        val options = linkedMapOf<String, WorkOption>()
+        for (el in box.select("[orichoice], input[type=radio], [data-value], span[data], .Answer[data]")) {
+            if (el.tagName() == "input" && el.attr("name") != answerField) continue
+            val key = el.attr("orichoice").ifBlank { el.attr("value") }
+                .ifBlank { el.attr("data-value") }.ifBlank { el.attr("data").substringBefore('|') }.trim()
+            val label = el.attr("aria-label").ifBlank { el.closest("label, .Answer, li")?.text().orEmpty() }
+            val positive = when (key.lowercase()) {
+                "true", "t", "正确", "对", "√" -> true
+                "false", "f", "错误", "错", "×" -> false
+                "a", "b", "0", "1", "2" -> when {
+                    label.contains('错') || label.contains('×') -> false
+                    label.contains('对') || label.contains("正确") || label.contains('√') -> true
+                    else -> key == "1" || key.equals("A", ignoreCase = true)
+                }
+                else -> continue
+            }
+            val text = if (positive) "正确" else "错误"
+            options[text] = WorkOption(key, text)
+        }
+        if (options.size == 2) return options.values.toList()
+        // 仅渲染正误图标的页面没有 orichoice，沿用判断题的布尔表单值。
+        return listOf(WorkOption("true", "正确"), WorkOption("false", "错误"))
     }
 
     private fun parseOptions(box: Element): List<WorkOption> {
@@ -199,8 +274,7 @@ object HomeworkParser {
      * task-work 状态页里的成绩：`<p class="Number"> 10 <span>分</span> </p>`。
      * 还没批阅、没有分数时返回空串。
      */
-    fun parseScore(html: String): String {
-        val doc = Jsoup.parse(html)
+    fun parseScore(doc: Document): String {
         val text = doc.selectFirst("p.Number")?.text()?.trim().orEmpty()
         if (text.isBlank()) return ""
         return Regex("\\d+(?:\\.\\d+)?").find(text)?.value.orEmpty()
@@ -210,9 +284,13 @@ object HomeworkParser {
     fun parseRedoable(html: String): Boolean =
         html.contains("onclick=\"redo()\"") || html.contains("onclick='redo()'")
 
-    /** 从 doHomeWork 地址里取 workAnswerId（重做接口要带） */
+    /** 首次作答时编号可能尚未分配。 */
+    fun validAnswerId(value: String?): String = value?.trim()?.takeIf {
+        it.all(Char::isDigit) && it.any { digit -> digit != '0' }
+    }.orEmpty()
+
     fun workAnswerId(url: String): String =
-        Regex("workAnswerId=(\\d+)").find(url)?.groupValues?.get(1).orEmpty()
+        validAnswerId(Regex("[?&]workAnswerId=(\\d+)(?:[&#]|$)").find(url)?.groupValues?.get(1))
 
     // ------------------------------------------------------------ 题型映射
 
@@ -224,10 +302,10 @@ object HomeworkParser {
     }
 
     fun typeCodeOf(name: String): Int = when {
+        name.contains("判断") || name.contains("正误") || name.contains("是非") || name.contains("对错") -> 3
         name.contains("单选") -> 0
         name.contains("多选") || name.contains("不定项") -> 1
         name.contains("填空") -> 2
-        name.contains("判断") -> 3
         else -> 4 // 简答 / 论述 / 名词解释 / 计算 / 其它
     }
 }

@@ -93,10 +93,23 @@ object AccountStore {
         persist(list)
     }
 
+    /** 异步任务只更新自己读取的版本，不能恢复已删除的账号或覆盖新登录。 */
+    @Synchronized
+    fun updateIfCurrent(original: Account, updated: Account) {
+        if (original.id == updated.id && _accounts.value.any { it == original }) upsert(updated)
+    }
+
+    @Synchronized
+    fun rememberFaceIfPresent(id: String, objectId: String) {
+        if (_accounts.value.any { it.id == id }) Settings.setFaceObjectId(id, objectId)
+    }
+
     /** 只有用户显式删除才允许把列表写空 */
     @Synchronized
-    fun remove(id: String) =
+    fun remove(id: String) {
         persist(_accounts.value.filterNot { it.id == id }, allowEmpty = true)
+        Settings.clearFaceObjectId(id)
+    }
 
     /**
      * 返回 Store 中存储实例的副本。

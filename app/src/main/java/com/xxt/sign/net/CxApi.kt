@@ -2,15 +2,22 @@ package com.xxt.sign.net
 
 import com.xxt.sign.core.LogStore
 import com.xxt.sign.core.SignTrace
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
-data class Course(val courseId: String, val classId: String, val name: String = "")
+data class Course(val courseId: String, val classId: String, val name: String = "") {
+    val key: String get() = "$courseId:$classId"
+}
 
 data class SignLocation(val address: String, val lat: String, val lon: String)
 
@@ -23,12 +30,27 @@ class SignOptions(
     /** 人机验证通过后拿到的 validate，签到时要回传 */
     var validate: String? = null,
     /**
+     * 服务端在 `validate_xxx` / `checkFace_xxx` 里下发的上下文。
+     * 人脸和验证码重发时都要原样带回，否则会反复要求验证。
+     */
+    var enc2: String? = null,
+    /**
      * 二维码签到的 rcode。
      * 格式就是扫到的那串：`SIGNIN:aid=<aid>&source=15&Code=<code>&enc=<enc>`
      * 服务端不会把 code/enc 下发（signDetail 里这两个字段不存在），
      * 所以必须把扫码原文传回去。
      */
     var rcode: String? = null,
+    /** 拍照签到：上传后拿到的 objectId */
+    var photoObjectId: String? = null,
+    /** 人脸签到：这一轮使用的照片 objectId（currentFaceId） */
+    var faceObjectId: String? = null,
+    /** 人脸签到：`check-face-result` 换回来的 enc */
+    var faceEnc: String? = null,
+    /** 人脸签到：`check-face-result` 换回来的 code */
+    var faceCode: String? = null,
+    /** 人脸失败后带 1 重发一次，等价于官方页面的「确认是我本人」 */
+    var faceFailConfirmed: Int = 0,
     /** 限定只在这些 "courseId:classId" 里找签到活动；空集合 = 全部课程 */
     var courseFilter: Set<String> = emptySet(),
     /**
@@ -36,7 +58,7 @@ class SignOptions(
      * 服务端两者都接受，但带上正确的值更像官方客户端。
      */
     var appType: Int = CxApi.APP_TYPE_COURSE,
-    /** 扫到 enc 的时刻，用来配合 ewmRefreshTime 判断这个 enc 还能不能用 */
+    /** 扫码或取得新码的单调时钟时间，重复使用原码不能延长有效期。 */
     var encAt: Long = 0L
 ) {
     /** 派生一个只改了 validate 的副本 */
@@ -46,12 +68,58 @@ class SignOptions(
         aid = aid,
         location = location,
         validate = v,
+        enc2 = enc2,
         rcode = rcode,
+        photoObjectId = photoObjectId,
+        faceObjectId = faceObjectId,
+        faceEnc = faceEnc,
+        faceCode = faceCode,
+        faceFailConfirmed = faceFailConfirmed,
+        courseFilter = courseFilter,
+        appType = appType,
+        encAt = encAt
+    )
+
+    /** 派生一个换了人脸照片的副本（重试时用） */
+    fun withFace(imageObjectId: String?, enc: String?, code: String?, confirmed: Int): SignOptions =
+        SignOptions(
+            signCode = signCode,
+            enc = enc,
+            aid = aid,
+            location = location,
+            validate = validate,
+            enc2 = enc2,
+            rcode = rcode,
+            photoObjectId = photoObjectId,
+            faceObjectId = imageObjectId,
+            faceEnc = enc,
+            faceCode = code,
+            faceFailConfirmed = confirmed,
+            courseFilter = courseFilter,
+            appType = appType,
+            encAt = encAt
+        )
+
+    /** 派生一个换了拍照 objectId 的副本 */
+    fun withPhoto(objectId: String?): SignOptions = SignOptions(
+        signCode = signCode,
+        enc = enc,
+        aid = aid,
+        location = location,
+        validate = validate,
+        enc2 = enc2,
+        rcode = rcode,
+        photoObjectId = objectId,
+        faceObjectId = faceObjectId,
+        faceEnc = faceEnc,
+        faceCode = faceCode,
+        faceFailConfirmed = faceFailConfirmed,
         courseFilter = courseFilter,
         appType = appType,
         encAt = encAt
     )
 }
+
 
 /**
  * 会话已失效（HTTP 401/403）。
@@ -83,7 +151,12 @@ private fun JSONObject.strAny(vararg keys: String): String {
 /**
  * 学习通签到相关接口。所有请求都带该账号的 Cookie。
  */
-class CxApi(private val s: CxSession) {
+class CxApi(
+    private val s: CxSession,
+    private val liveLocation: suspend () -> com.xxt.sign.core.LocationHelper.Bd09Fix? = {
+        com.xxt.sign.core.LocationHelper.currentBd09(com.xxt.sign.App.ctx)
+    }
+) {
 
     /** 直接用该账号自己的客户端，保证 UA / Cookie 都一致 */
     val client: OkHttpClient get() = s.client
@@ -96,98 +169,27 @@ class CxApi(private val s: CxSession) {
 
     // ---------------------------------------------------------------- 课程
 
-    suspend fun getCourses(): List<Course> = withContext(Dispatchers.IO) {
-        val uid = s.uid
-        if (uid.isNotBlank()) {
-            CourseCache.get(uid)?.let { return@withContext it }
-        }
-        val list = loadCourses()
-        if (uid.isNotBlank() && list.isNotEmpty()) CourseCache.put(uid, list)
-        list
-    }
-
-    private suspend fun loadCourses(): List<Course> = withContext(Dispatchers.IO) {
-        val out = LinkedHashMap<String, Course>()
-
-        // 主路径：backclazzdata 的结构是
-        //   channelList[i].content.id                    -> clazzId
-        //   channelList[i].content.cpi                   -> cpi
-        //   channelList[i].content.course.data[0].id     -> courseId
-        //   channelList[i].content.course.data[0].name   -> 课程名
-        runCatching {
-            val r = c.get("https://mooc1-api.chaoxing.com/mycourse/backclazzdata?view=json&rss=1")
-            if (r.body.trimStart().startsWith("{")) parseBackclazz(JSONObject(r.body), out)
-        }
-
-        if (out.isEmpty()) {
-            runCatching {
-                val r = c.postForm(
-                    "https://mooc1-1.chaoxing.com/visit/courselistdata",
-                    mapOf("courseType" to "1", "courseFolderId" to "0", "courseFolderSize" to "0"),
-                    mapOf("Accept" to "text/html, */*; q=0.01", "X-Requested-With" to "XMLHttpRequest")
-                )
-                val html = r.body.replace("&amp;", "&")
-                Regex("course_(\\d+)_(\\d+)").findAll(html).forEach {
-                    out[it.groupValues[1]] = Course(it.groupValues[1], it.groupValues[2])
-                }
-                Regex("courseid=(\\d+)&clazzid=(\\d+)").findAll(html).forEach {
-                    out[it.groupValues[1]] = Course(it.groupValues[1], it.groupValues[2])
-                }
-                Regex("/visit/stucoursemiddle\\?courseid=(\\d+)[^\"']*clazzid=(\\d+)").findAll(html).forEach {
-                    out[it.groupValues[1]] = Course(it.groupValues[1], it.groupValues[2])
-                }
-            }
-        }
-        out.values.toList()
-    }
-
-    /** 按 backclazzdata 的真实结构解析课程 */
-    private fun parseBackclazz(json: JSONObject, out: MutableMap<String, Course>) {
-        val channels = json.optJSONArray("channelList") ?: return
-        for (i in 0 until channels.length()) {
-            val content = channels.optJSONObject(i)?.optJSONObject("content") ?: continue
-            val classId = content.optString("id")
-            if (classId.isBlank() || !classId.all { it.isDigit() }) continue
-            val className = content.optString("name")
-            val data = content.optJSONObject("course")?.optJSONArray("data") ?: continue
-            for (j in 0 until data.length()) {
-                val co = data.optJSONObject(j) ?: continue
-                val courseId = co.optString("id")
-                if (courseId.isBlank() || !courseId.all { it.isDigit() }) continue
-                out[courseId] = Course(
-                    courseId = courseId,
-                    classId = classId,
-                    name = co.optString("name").ifBlank { className }
-                )
-            }
-        }
-    }
+    internal suspend fun catalog(force: Boolean = false, onCourse: (Course) -> Unit = {}) =
+        SignCatalog(s).load(force, onCourse)
 
     // ------------------------------------------------------------ 活动查询
 
     /** 某课程下正在进行、且是签到 / 签退的活动 */
-    suspend fun activeList(courseId: String, classId: String): List<JSONObject> = withContext(Dispatchers.IO) {
+    internal suspend fun activeList(courseId: String, classId: String): ActivePage = withContext(Dispatchers.IO) {
         val url = "https://mobilelearn.chaoxing.com/v2/apis/active/student/activelist" +
             "?fid=${s.schoolId.ifBlank { "0" }}&courseId=$courseId&classId=$classId&_=${System.currentTimeMillis()}"
-        val j = runCatching { JSONObject(c.get(url).body) }.getOrNull()
-            ?: return@withContext emptyList()
-        val d = j.optJSONObject("data") ?: return@withContext emptyList()
-        val a = d.optJSONArray("activeList") ?: return@withContext emptyList()
-        (0 until a.length()).mapNotNull { a.optJSONObject(it) }
-            .filter {
-                if (it.optInt("status", 0) != 1) return@filter false
-                // 2 = 签到，74 = 签退。两者字段结构完全一致，只差一个 activeId。
-                // 官方 IM 推送也是同时处理这两种（atype != 2 && atype != 74 才忽略）。
-                val t = it.optInt("activeType", 2)
-                t == TYPE_ACTIVITY_SIGN || t == TYPE_ACTIVITY_SIGN_OUT
-            }
+        val response = c.get(url)
+        check(response.code == 200) { "课堂活动读取失败（HTTP ${response.code}）" }
+        val j = JSONObject(response.body)
+        check(!j.has("result") || j.optString("result") in setOf("true", "1")) { "课堂活动查询失败" }
+        val a = j.optJSONObject("data")?.optJSONArray("activeList") ?: error("课堂活动列表格式异常")
+        SignData.activities(a)
     }
 
     /** 活动详情：含 signCode / enc / code / ifRefreshEwm / 经纬度 等 */
     suspend fun signDetail(aid: String): JSONObject = withContext(Dispatchers.IO) {
         val url = "https://mobilelearn.chaoxing.com/newsign/signDetail?activePrimaryId=$aid&type=1"
-        val j = JSONObject(tracedGet("signDetail", aid, url).body)
-        j.optJSONObject("data") ?: j
+        SignData.detail(tracedGet("signDetail", aid, url), aid)
     }
 
     /**
@@ -207,9 +209,7 @@ class CxApi(private val s: CxSession) {
             }
         }
         val url = "https://mobilelearn.chaoxing.com/v2/apis/active/getPPTActiveInfo?activeId=$aid"
-        val body = tracedGet("getPPTActiveInfo", aid, url).body
-        val j = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
-        val data = j.optJSONObject("data") ?: j
+        val data = SignData.info(tracedGet("getPPTActiveInfo", aid, url), aid)
         synchronized(infoLock) {
             infoCache[aid] = System.currentTimeMillis() to data
         }
@@ -230,7 +230,7 @@ class CxApi(private val s: CxSession) {
             val j = JSONObject(body)
             val ok = j.optBoolean("result") || j.optInt("result", 0) == 1
             if (!ok) {
-                LogStore.add("[二维码] refreshQRCode 未拿到 enc：${j.optString("errorMsg").take(40)}", true)
+                LogStore.add("[二维码] 刷新失败", false)
                 return@runCatching null
             }
             sequenceOf(
@@ -263,7 +263,7 @@ class CxApi(private val s: CxSession) {
         val cookieNames = cookieNamesFor(url)
         return try {
             val r = c.get(url, headers)
-            val statusContent = if (saveHtml) extractStatusContent(r.body) else null
+            val statusContent = if (saveHtml && SignTrace.isEnabled()) extractStatusContent(r.body) else null
             SignTrace.record(
                 step = step,
                 account = s.account.display,
@@ -311,7 +311,8 @@ class CxApi(private val s: CxSession) {
         }
         val cookieNames = cookieNamesFor(url)
         return try {
-            val r = c.postForm(url, form, headers)
+            val r = c.newBuilder().callTimeout(50, java.util.concurrent.TimeUnit.SECONDS)
+                .retryOnConnectionFailure(false).build().postForm(url, form, headers)
             SignTrace.record(
                 step = step,
                 account = s.account.display,
@@ -368,13 +369,14 @@ class CxApi(private val s: CxSession) {
             LogStore.add(
                 "[诊断] preSign(${r.code}) aid=$aid courseId=${courseId.ifBlank { "空" }} " +
                     "classId=${classId.ifBlank { "空" }} html=${r.body.length}B" +
-                    (status?.let { " status=$it" } ?: ""),
+                    (if (status != null) " 返回状态提示" else ""),
                 r.code in 200..299 && status == null
             )
             if (r.code == 401 || r.code == 403) {
                 throw CxSessionExpiredException("预签到返回 HTTP ${r.code}")
             }
-            com.xxt.sign.core.Jitter.betweenRequests()
+            if (r.code !in 200..299 || r.body.isBlank()) throw SignReadError("预签到响应异常（HTTP ${r.code}）")
+            if (r.finalUrl.contains("passport2.chaoxing.com")) throw CxSessionExpiredException("预签到要求重新登录")
             status
         }
 
@@ -440,15 +442,22 @@ class CxApi(private val s: CxSession) {
                     "X-Requested-With" to "XMLHttpRequest"
                 )
             )
-        }.getOrElse { return@withContext SignOutcome.Failed("请求失败：${it.message}") }
+        }.getOrElse {
+            if (it is CancellationException) throw it
+            return@withContext SignOutcome.Unknown("未收到提交结果，请先核对签到状态")
+        }
 
         LogStore.add(
-            "[诊断] stuSignajax(${r.code}) aid=$aid -> '${r.body.trim().take(120)}'",
+            "[诊断] stuSignajax(${r.code}) aid=$aid 响应长度=${r.body.length}",
             r.code in 200..299
         )
 
         if (r.code == 401 || r.code == 403) {
             throw CxSessionExpiredException("签到提交返回 HTTP ${r.code}")
+        }
+        if (r.code !in 200..299) return@withContext SignOutcome.Unknown("提交返回 HTTP ${r.code}，请核对签到状态")
+        if (r.body.isBlank() || r.body.trimStart().let { it.startsWith("<") || it.startsWith("{") }) {
+            return@withContext SignOutcome.Unknown("提交响应异常，请先核对签到状态")
         }
         SignResponse.classify(r.body)
     }
@@ -489,6 +498,15 @@ class CxApi(private val s: CxSession) {
             "location" to (loc?.let { locationJson(it) } ?: "")
         )
         if (!opt.validate.isNullOrBlank()) m["validate"] = opt.validate!!
+        if (!opt.enc2.isNullOrBlank()) m["enc2"] = opt.enc2!!
+        if (!opt.photoObjectId.isNullOrBlank()) m["objectId"] = opt.photoObjectId!!
+        if (!opt.faceObjectId.isNullOrBlank()) {
+            m["currentFaceId"] = opt.faceObjectId!!
+            m["ifCFP"] = "0"
+            if (!opt.faceEnc.isNullOrBlank()) m["faceEnc"] = opt.faceEnc!!
+            m["faceCode"] = opt.faceCode.orEmpty()
+            m["faceFailConfirmed"] = opt.faceFailConfirmed.toString()
+        }
         return m
     }
 
@@ -502,26 +520,67 @@ class CxApi(private val s: CxSession) {
         detail: JSONObject,
         courseId: String,
         classId: String,
-        opt: SignOptions
+        opt: SignOptions,
+        info: JSONObject
     ): SignOutcome {
         val aid = detail.optString("id").ifBlank { detail.optString("activePrimaryId") }
         if (aid.isBlank()) return SignOutcome.Blocked("活动 ID 缺失")
 
-        val info = runCatching { pptActiveInfo(aid) }.getOrNull()
-        val otherId = detail.optInt("otherId", -1).takeIf { it >= 0 }
-            ?: info?.optInt("otherId", -1)?.takeIf { it >= 0 }
-            ?: -1
+        if (opt.aid != null && opt.aid != aid) return SignOutcome.Blocked("活动编号变化，请重新检测")
+        val otherId = detail.optInt("otherId", -1)
+        if (info.optInt("status", 1) != 1 || info.optInt("otherId", otherId) != otherId ||
+            info.strAny("id").let { it.isNotBlank() && it != aid }) {
+            return SignOutcome.Blocked("活动已结束或类型发生变化，请重新检测")
+        }
         // signDetail 里叫 ifPhoto，getPPTActiveInfo 里叫 ifphoto
         val ifPhoto = detail.intAny("ifPhoto", "ifphoto")
-            .takeIf { it != 0 } ?: (info?.intAny("ifphoto", "ifPhoto") ?: 0)
+            .takeIf { it != 0 } ?: info.intAny("ifphoto", "ifPhoto")
         // ifopenAddress 只在 getPPTActiveInfo 里，且是全小写
         val needAddress = requiresLocation(otherId, info, detail)
         // 二维码/手势/签到码/位置由 otherId 明确标识。ifPhoto 在这些活动中
         // 也可能被服务端置位，不能仅凭这个辅助字段覆盖活动类型。
-        if (otherId != TYPE_QRCODE && otherId != TYPE_GESTURE && otherId != TYPE_CODE &&
+        val needPhoto = otherId != TYPE_QRCODE && otherId != TYPE_GESTURE && otherId != TYPE_CODE &&
             otherId != TYPE_LOCATION && ifPhoto == 1
-        ) {
-            return SignOutcome.Blocked("此活动要求本人现场拍照；图片代传功能已移除，请本人在学习通完成")
+        if (needPhoto && opt.photoObjectId.isNullOrBlank()) {
+            return SignOutcome.NeedPhoto("此活动需要拍照签到：请选择一张照片")
+        }
+
+        // 人脸识别：官方页面先向服务端要本轮 faceEnc，再把它和照片 objectId 一起提交。
+        // 照片优先用用户显式选过的，其次用账号在学习通里已采集的人脸照片。
+        val faceRequired = info.optInt("openCheckFaceFlag", 0) == 1
+        if (faceRequired) {
+            val refererForFace = buildPreSignUrl(courseId, classId, aid, s.uid, opt.appType, opt.rcode)
+            var faceId = opt.faceObjectId?.takeIf { it.isNotBlank() }
+                ?: com.xxt.sign.core.Settings.faceObjectId(s.account.id)
+            if (faceId.isNullOrBlank()) {
+                faceId = try {
+                    fetchProfileFaceObjectId()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    return SignOutcome.Failed("无法读取人脸资料，请检查登录状态或网络后重试")
+                }
+                if (faceId.isNullOrBlank()) {
+                    return SignOutcome.NeedFace("该账号在学习通里没有可用的人脸照片，请选择一张")
+                }
+            }
+            var faceEnc = opt.faceEnc
+            var faceCode = opt.faceCode
+            if (faceEnc.isNullOrBlank()) {
+                val pair = runCatching { requestFaceEnc(aid, faceId, refererForFace) }.getOrElse {
+                    if (it is CancellationException) throw it
+                    return SignOutcome.Failed("人脸验证请求失败，请稍后重试")
+                }
+                faceEnc = pair.first
+                faceCode = pair.second
+                if (faceEnc.isNullOrBlank()) {
+                    return SignOutcome.Failed("人脸验证响应异常，请稍后重试")
+                }
+            }
+            opt.faceObjectId = faceId
+            opt.faceEnc = faceEnc
+            opt.faceCode = faceCode
+            LogStore.add("[签到] 已收到人脸验证响应", true)
         }
 
         // 仅当活动需要位置校验（或调用方显式指定 opt.location）时才拉定位并附带位置字段：
@@ -530,7 +589,7 @@ class CxApi(private val s: CxSession) {
         // 地址校验类活动拿不到坐标就**不提交**，绝不用 -1,-1 硬发一次浪费机会。
         val loc = when {
             opt.location != null -> opt.location
-            needAddress -> runCatching { locationOf(detail, aid) }.getOrNull()
+            needAddress -> locationOf(detail, info)
             else -> null
         }
         if (loc == null && needAddress) {
@@ -546,9 +605,9 @@ class CxApi(private val s: CxSession) {
         var qrRefreshed = false
         if (otherId == TYPE_QRCODE) {
             val previousEnc = opt.enc?.takeIf { it.isNotBlank() }
-            val ttlMs = (info?.optInt("ewmRefreshTime", 0) ?: 0) * 1000L
+            val ttlMs = info.optInt("ewmRefreshTime", 0) * 1000L
             val stale = ttlMs > 0 && opt.encAt > 0 &&
-                System.currentTimeMillis() - opt.encAt > ttlMs
+                android.os.SystemClock.elapsedRealtime() - opt.encAt >= ttlMs
             val needsRefresh = previousEnc == null || stale
             val resolvedEnc = if (needsRefresh) refreshQRCode(aid) else previousEnc
             if (resolvedEnc.isNullOrBlank()) {
@@ -559,11 +618,11 @@ class CxApi(private val s: CxSession) {
                 }
                 return SignOutcome.Blocked(message)
             }
-            // Even if the server repeats the same value, a stale QR must establish a new preSign context.
             qrRefreshed = needsRefresh
             qrEnc = resolvedEnc
             opt.enc = resolvedEnc
-            opt.encAt = System.currentTimeMillis()
+            if (stale && resolvedEnc == previousEnc) return SignOutcome.Blocked("二维码已过期，请重新扫码")
+            if (resolvedEnc != previousEnc || opt.encAt == 0L) opt.encAt = android.os.SystemClock.elapsedRealtime()
             opt.rcode = rcodeWithEnc(opt.rcode, resolvedEnc)
         }
 
@@ -573,10 +632,8 @@ class CxApi(private val s: CxSession) {
         // 普通人工验证码重试仍复用原上下文，只有二维码本身过期并刷新时才重新预签。
         if (opt.validate.isNullOrBlank() || qrRefreshed) {
             val pre = preSign(preSignUrl, aid, courseId, classId)
-            if (!pre.isNullOrBlank()) {
-                return if (SignResponse.isCaptcha(pre)) SignOutcome.NeedCaptcha(pre)
-                else SignOutcome.Failed("预签到失败：$pre")
-            }
+            SignResponse.preflight(pre, info.optInt("ifNeedVCode", 0) == 1, !opt.validate.isNullOrBlank())
+                ?.let { return it }
         }
 
         var signCode = ""
@@ -674,8 +731,7 @@ class CxApi(private val s: CxSession) {
      *     实时定位失败时**绝不静默回退到旧固定坐标**（避免发错教学楼），直接报错提示重试或切模式；
      *  3. 「固定坐标」模式 —— 直接原样提交已保存的 BD-09 坐标。
      */
-    suspend fun locationOf(detail: JSONObject, aid: String): SignLocation? {
-        val info = runCatching { pptActiveInfo(aid) }.getOrNull()
+    private suspend fun locationOf(detail: JSONObject, info: JSONObject?): SignLocation? {
         val address = info?.strAny("locationText").orEmpty()
             .ifBlank { detail.strAny("locationText") }
 
@@ -686,27 +742,20 @@ class CxApi(private val s: CxSession) {
         val teacherLoc = resolveRawLocation(lat, lon, address)
         if (teacherLoc != null) {
             // 服务端给了教师标注点：直接用它，距离必然在范围内。
-            LogStore.add("[签到] 位置：采用服务端返回的教师坐标 ${teacherLoc.lat},${teacherLoc.lon}", true)
+            LogStore.add("[签到] 位置：采用活动坐标", true)
             return teacherLoc
         }
         if (lat.isNotBlank() || lon.isNotBlank()) {
             // 服务端给了 0,0 / -1,-1 这类占位值：说清楚为什么没用它，否则日志会像“凭空换了个坐标”
-            LogStore.add("[签到] 位置：服务端教师坐标不可用（$lat,$lon），改用本次设置", false)
+            LogStore.add("[签到] 位置：活动坐标不可用，改用本次设置", false)
         }
 
         val s = com.xxt.sign.core.Settings
         if (s.useCurrentLocation) {
-            val fix = runCatching {
-                com.xxt.sign.core.LocationHelper.currentBd09Shared(
-                    com.xxt.sign.App.ctx,
-                    timeoutMs = 15_000L
-                )
-            }.getOrNull()
+            val fix = liveLocation()
             if (fix != null) {
                 LogStore.add(
-                    "[签到] 位置：提交 ${fix.latText},${fix.lonText}（BD-09 · 实时定位 · " +
-                        "${fix.provider} 精度${fix.accuracy}m · ${fix.ageText} · ${fix.note}）" +
-                        if (address.isNotBlank()) " 地址=$address" else "",
+                    "[签到] 位置：实时定位（BD-09 · ${fix.provider} 精度${fix.accuracy}m）",
                     true
                 )
                 return SignLocation(address, fix.latText, fix.lonText)
@@ -717,16 +766,88 @@ class CxApi(private val s: CxSession) {
 
         val savedLoc = resolveRawLocation(s.latitude, s.longitude, address)
         if (savedLoc != null) {
-            val favName = s.matchedFavoriteName(savedLoc.lat, savedLoc.lon)
-            LogStore.add(
-                "[签到] 位置：原样提交 ${savedLoc.lat},${savedLoc.lon}（固定坐标 · BD-09" +
-                    (favName?.let { " · $it" } ?: "") + "）" +
-                    if (address.isNotBlank()) " 地址=$address" else "",
-                true
-            )
+            LogStore.add("[签到] 位置：固定坐标（BD-09）", true)
             return savedLoc
         }
         return null
+    }
+
+    // ------------------------------------------------------------ 人脸 / 拍照
+
+    /**
+     * 取账号在学习通里已采集的人脸照片 objectId。
+     * 接口返回 `data.oldObjectId`，照片本体在 `https://p.cldisk.com/star4/<id>/origin.jpg`。
+     * 账号没采集过人脸时返回 null。
+     */
+    suspend fun fetchProfileFaceObjectId(): String? = withContext(Dispatchers.IO) {
+        val r = tracedGet(
+            "faceProfile", "",
+            "https://mobilelearn.chaoxing.com/v2/apis/sign/collectionfilephotoEnc?DB_STRATEGY=DEFAULT"
+        )
+        check(r.code in 200..299)
+        val j = JSONObject(r.body)
+        check(j.optString("result") !in setOf("false", "0") && j.has("data"))
+        if (j.isNull("data") && j.optString("result") in setOf("true", "1")) return@withContext null
+        j.getJSONObject("data").strAny("oldObjectId").takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * 换取本轮人脸校验用的 faceEnc / faceCode。
+     * faceResult 里的活体与采集状态按「已通过」上报，结构与官方页面一致。
+     */
+    suspend fun requestFaceEnc(
+        aid: String,
+        faceImageObjectId: String,
+        referer: String
+    ): Pair<String?, String?> = withContext(Dispatchers.IO) {
+        val faceResult = JSONObject().apply {
+            put("currentFaceId", faceImageObjectId)
+            put("LiveDetectionStatus", 1)
+            put("collectStatus", 1)
+            put("cxtime", System.currentTimeMillis().toString())
+        }.toString()
+        val url = "https://mobilelearn.chaoxing.com/pptSign/check-face-result" +
+            "?activeId=$aid&faceResult=${enc(faceResult)}"
+        val r = tracedGet("checkFaceResult", aid, url, headers = mapOf("Referer" to referer))
+        val j = runCatching { JSONObject(r.body) }.getOrNull() ?: return@withContext null to null
+        j.optString("enc").trim().takeIf { it.isNotBlank() } to
+            j.optString("code").trim().takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * 上传一张图片到学习通云盘，返回 objectId。
+     * 拍照签到与「自备人脸照片」都走这里：先换 token，再 multipart 上传。
+     */
+    suspend fun uploadImage(bytes: ByteArray): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val tokenResp = tracedGet(
+                "cloudToken",
+                "",
+                "https://pan-yz.chaoxing.com/api/token/uservalid"
+            )
+            val token = JSONObject(tokenResp.body).optString("_token").trim()
+            if (tokenResp.code !in 200..299 || token.isBlank() || token == "null") {
+                LogStore.add("[上传] 云盘 token 为空，无法上传照片", false)
+                return@runCatching null
+            }
+            val part = MultipartBody.Builder().setType(MultipartBody.FORM)
+                .addFormDataPart("puid", s.uid)
+                .addFormDataPart(
+                    "file",
+                    "${UUID.randomUUID()}.jpg",
+                    bytes.toRequestBody("image/jpeg".toMediaType())
+                )
+                .build()
+            val req = Request.Builder()
+                .url("https://pan-yz.chaoxing.com/upload?_from=mobilelearn&_token=$token")
+                .post(part)
+                .build()
+            val r = c.newBuilder().callTimeout(50, java.util.concurrent.TimeUnit.SECONDS)
+                .retryOnConnectionFailure(false).build().exec(req)
+            LogStore.add("[上传] 照片 ${bytes.size}B -> HTTP ${r.code}", r.code in 200..299)
+            if (r.code !in 200..299) return@runCatching null
+            JSONObject(r.body).strAny("objectId").takeIf { it.isNotBlank() }
+        }.getOrNull()
     }
 
     companion object {
@@ -755,17 +876,13 @@ class CxApi(private val s: CxSession) {
         }
 
         internal fun extractStatusContent(html: String): String? =
-            Regex("id=\"statuscontent\"[^>]*>(.*?)</", RegexOption.DOT_MATCHES_ALL)
-                .find(html)?.groupValues?.getOrNull(1)
-                ?.replace(Regex("<[^>]+>"), "")
-                ?.replace(Regex("\\s"), "")
-                ?.takeIf { it.isNotBlank() }
+            org.jsoup.Jsoup.parse(html).getElementById("statuscontent")?.text()?.trim()?.takeIf { it.isNotBlank() }
 
         /** 是否需要获取并附带定位坐标（位置签到，或服务端明确开启 ifopenAddress=1） */
         internal fun requiresLocation(otherId: Int, info: JSONObject?, detail: JSONObject): Boolean =
             otherId == TYPE_LOCATION ||
                 info?.intAny("ifopenAddress") == 1 ||
-                (info == null && detail.intAny("ifGetRange") == 1)
+                ((info == null || info.isNull("ifopenAddress")) && detail.intAny("ifGetRange") == 1)
 
         /** getPPTActiveInfo 的缓存时长：一次签到内多个环节共用，但不能让 enc / 闸门过期 */
         private const val INFO_TTL_MS = 60_000L
@@ -865,10 +982,10 @@ class CxApi(private val s: CxSession) {
 }
 
 /**
- * 课程列表缓存。巡检频率高，每次都重新拉课程列表太浪费。
+ * 只缓存已完整读取的课堂。用户主动刷新时按账号失效。
  */
 object CourseCache {
-    private const val TTL_MS = 10 * 60 * 1000L
+    private const val TTL_MS = 60_000L
     private val map = HashMap<String, Pair<Long, List<Course>>>()
 
     @Synchronized
@@ -887,5 +1004,5 @@ object CourseCache {
     }
 
     @Synchronized
-    fun clear() = map.clear()
+    fun invalidate(uid: String) { map.remove(uid) }
 }

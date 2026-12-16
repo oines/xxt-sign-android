@@ -6,7 +6,7 @@ import android.view.ViewGroup
 import androidx.recyclerview.widget.RecyclerView
 import com.xxt.sign.databinding.ItemStatusBinding
 
-data class StatusItem(val title: String, val detail: String, val ok: Boolean)
+data class StatusItem(val title: String, val detail: String, val ok: Boolean, val uncertain: Boolean = false)
 
 class StatusAdapter : RecyclerView.Adapter<StatusAdapter.VH>() {
 
@@ -34,7 +34,11 @@ class StatusAdapter : RecyclerView.Adapter<StatusAdapter.VH>() {
         fun bind(i: StatusItem) {
             b.tvTitle.text = i.title
             b.tvBody.text = i.detail
-            b.tvBody.setTextColor(if (i.ok) Color.parseColor("#2E7D32") else Color.parseColor("#C62828"))
+            b.tvBody.setTextColor(when {
+                i.uncertain -> Color.parseColor("#996000")
+                i.ok -> Color.parseColor("#2E7D32")
+                else -> Color.parseColor("#C62828")
+            })
         }
     }
 }

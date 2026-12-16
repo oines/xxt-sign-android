@@ -6,6 +6,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -21,10 +22,12 @@ import com.xxt.sign.study.StudyCourseStore
 import com.xxt.sign.work.HomeworkApi
 import com.xxt.sign.work.HomeworkCourse
 import com.xxt.sign.work.HomeworkItem
-import com.xxt.sign.work.HomeworkParser
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 「作业」页（做题页右上角切换过来）。
@@ -42,7 +45,15 @@ class HomeworkFragment : Fragment() {
     private var loadJob: Job? = null
     private var redoJob: Job? = null
     private var accountId = ""
-    private var api: HomeworkApi? = null
+    private var knownCourses: List<HomeworkCourse> = emptyList()
+    private val detailLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            cache = null
+            if (_b != null) {
+                if (accountId == Settings.studyAccountId) load(force = true) else refreshAccount()
+            }
+        }
+    }
 
     /**
      * 当前选中的课程（多选，`courseId:clazzId`）。空 = 全部课程。
@@ -80,13 +91,27 @@ class HomeworkFragment : Fragment() {
 
     override fun onResume() {
         super.onResume()
+        refreshAccount()
+    }
+
+    override fun onHiddenChanged(hidden: Boolean) {
+        super.onHiddenChanged(hidden)
+        if (!hidden && _b != null) refreshAccount()
+    }
+
+    private fun refreshAccount() {
         val acc = AccountStore.get(Settings.studyAccountId)
         refreshHeader(acc)
         val id = acc?.id.orEmpty()
         if (id != accountId) {
+            loadJob?.cancel()
+            redoJob?.cancel()
+            b.btnHomeworkFilter.isEnabled = true
+            knownCourses = emptyList()
+            adapter.submit(emptyList())
+            setBusy(false, "")
+            status("")
             accountId = id
-            // 换账号了，之前选的课程过滤没有意义
-            Settings.homeworkCourseFilter = emptySet()
             allItems = emptyList()
             if (acc == null) {
                 showEmpty("先到「账号」页勾选一个账号，再回来看作业。")
@@ -106,158 +131,123 @@ class HomeworkFragment : Fragment() {
     // ------------------------------------------------------------ 加载
 
     private fun load(force: Boolean) {
-        if (loadJob?.isActive == true) return
-        val acc = AccountStore.get(Settings.studyAccountId)
-        if (acc == null) {
-            showEmpty("先到「账号」页勾选一个账号，再回来看作业。")
-            return
-        }
-        if (!force && cacheAccountId == acc.id && cacheItems.isNotEmpty() &&
-            System.currentTimeMillis() - cacheAt < CACHE_MS
-        ) {
-            allItems = cacheItems
-            applyFilter()
-            updateEmptyState()
-            val unsent = cacheItems.count { it.unsubmitted }
-            val redoable = cacheItems.count { it.redoable }
-            status("共 ${cacheItems.size} 份需要处理的作业：未交 $unsent 份，可重做 $redoable 份（缓存）")
-            return
-        }
+        val acc = AccountStore.get(Settings.studyAccountId) ?: return refreshAccount()
+        if (acc.id != accountId) return refreshAccount()
+        loadJob?.cancel()
+        val filter = courseFilterKeys
         refreshHeader(acc)
-        setBusy(true, "正在准备账号…")
+        allItems = emptyList()
+        adapter.submit(emptyList())
+        b.tvHomeworkEmpty.visibility = View.GONE
+        setBusy(true, "正在读取课程…")
         loadJob = viewLifecycleOwner.lifecycleScope.launch {
             try {
+                val cached = withContext(Dispatchers.IO) { StudyCourseStore.load(acc.id)?.courses.orEmpty() }
+                knownCourses = cached.map { HomeworkCourse(it.courseId, it.clazzId, it.cpi, it.title) }
+                updateFilterButton()
+                val existing = cache
+                val keys = if (filter.isEmpty()) knownCourses.map { it.key }.toSet() else filter
+                if (!force && existing != null && existing.accountId == acc.id && keys.isNotEmpty() &&
+                    existing.courses.containsAll(keys) && System.currentTimeMillis() - existing.at in 0 until CACHE_MS
+                ) {
+                    allItems = existing.items.filter { it.course.key in keys }
+                    applyFilter()
+                    updateEmptyState()
+                    status("共 ${allItems.size} 份需要处理的作业（缓存）")
+                    return@launch
+                }
+                cache = null
+                status("正在准备账号…")
                 val (session, err) = SignEngine.sessionFor(acc)
-                if (session == null) {
-                    setBusy(false, "")
-                    showEmpty("账号不可用：${err.ifBlank { "请到账号页重新登录" }}")
-                    return@launch
-                }
-
-                var courses = StudyCourseStore.load(acc.id)?.courses.orEmpty()
-                if (courses.isEmpty()) {
+                checkNotNull(session) { err.ifBlank { "账号不可用，请重新登录" } }
+                if (knownCourses.isEmpty() || !knownCourses.map { it.key }.containsAll(filter)) {
                     status("正在获取课程列表…")
-                    courses = runCatching { StudyApi(session).getCourses() }.getOrDefault(emptyList())
-                    if (courses.isNotEmpty()) {
-                        StudyCourseStore.saveCourses(
-                            acc.id,
-                            courses,
-                            StudyCourseStore.load(acc.id)?.chapters.orEmpty()
-                        )
-                    }
-                }
-                if (courses.isEmpty()) {
-                    setBusy(false, "")
-                    showEmpty("没有读到课程。先到「刷课」页点「获取课程」。")
-                    return@launch
-                }
-
-                // 只刷新选中的课程。
-                //
-                // 速度问题就出在这里：一门课要串行拉 task-list 分页 + 每份作业 resolve + 逐题 scan，
-                // 14 门课全扫一遍要好几分钟。按课程过滤持久化之后，平时只看 1–2 门课，
-                // 刷新时间直接降到十分之一。
-                val filter = courseFilterKeys
-                val toScan = if (filter.isEmpty()) {
-                    courses
-                } else {
-                    courses.filter { "${it.courseId}:${it.clazzId}" in filter }
-                }
-                if (toScan.isEmpty()) {
-                    // 选中的课程一门都对不上课程列表 —— 多半是课程缓存过期（换学期/换了账号的课）。
-                    // **不要动用户的选择**，只把这次刷新降级成全部课程，并在状态栏说清楚。
-                    // （之前这里直接 Settings.homeworkCourseFilter = emptySet()，
-                    //   用户辛苦选的课被静默清掉，表现就是「选了也没用」。）
-                    LogStore.add(
-                        "[作业] 选中的 ${filter.size} 门课程都不在课程列表里（课程缓存可能过期），本次按全部课程刷新",
-                        false
-                    )
-                    status("选中的课程不在当前课程列表里（可能课程缓存过期），本次先刷新全部课程")
-                }
-                val scanList = if (toScan.isEmpty()) courses else toScan
-
-                val api = HomeworkApi(session)
-                this@HomeworkFragment.api = api
-                val found = mutableListOf<HomeworkItem>()
-                var failed = 0
-                scanList.forEachIndexed { index, c ->
-                    status(
-                        if (scanList.size == courses.size) "正在读取作业 ${index + 1}/${scanList.size}：${c.title}"
-                        else "正在读取选中课程 ${index + 1}/${scanList.size}：${c.title}"
-                    )
-                    val course = HomeworkCourse(c.courseId, c.clazzId, c.cpi, c.title)
-                    val items = runCatching { api.list(course) }.getOrNull()
-                    if (items == null) {
-                        failed++
-                    } else {
-                        for (item in items) {
-                            if (item.unsubmitted) {
-                                // 未交：先解析作答入口，再扫一遍题型；没有选择题的作业不显示
-                                val r = runCatching { api.resolve(course, item.workId) }.getOrNull()
-                                val scanned = withScan(api, item, r?.doHomeWorkUrl)
-                                if (scanned.hasChoice) found += scanned
-                                continue
-                            }
-                            if (!item.submitted) continue
-                            // 「待批阅」= 已经交了、等老师批。用户明确要求不显示，直接跳过。
-                            if (item.isPendingReview) continue
-                            // 已完成：再查一次状态页，拿分数和「重做」入口
-                            val r = runCatching { api.resolve(course, item.workId) }.getOrNull()
-                            val scored = item.copy(
-                                score = r?.score.orEmpty(),
-                                redoable = r?.redoable == true,
-                                answerId = r?.answerId.orEmpty().ifBlank {
-                                    HomeworkParser.workAnswerId(r?.doHomeWorkUrl.orEmpty())
-                                }
-                            )
-                            // 分数不满、或还没出分的，继续显示在列表里
-                            if (!scored.belowFull && scored.score.isNotBlank()) continue
-                            // 已交卷的作业进去是「查看详情」页，无法按题扫描题型；
-                            // 需要重做的都保留显示，题型由详情页自己判断。
-                            found += scored
+                    knownCourses = withContext(Dispatchers.IO) {
+                        val courses = StudyApi(session).getCourses()
+                        if (courses.isNotEmpty()) {
+                            StudyCourseStore.saveCourses(acc.id, courses, StudyCourseStore.load(acc.id)?.chapters.orEmpty())
                         }
+                        courses.map { HomeworkCourse(it.courseId, it.clazzId, it.cpi, it.title) }
                     }
                 }
-                found.sortWith(compareBy({ !it.unsubmitted }, { it.course.title }))
-
-                cacheAccountId = acc.id
-                cacheAt = System.currentTimeMillis()
-                cacheItems = found
-                allItems = found
-                applyFilter()
-                updateEmptyState()
-                setBusy(false, "")
-                val unsent = found.count { it.unsubmitted }
-                val redoable = found.count { it.redoable }
-                val tail = if (failed > 0) "（$failed 门课读取失败）" else ""
-                status("共 ${found.size} 份需要处理的作业：未交 $unsent 份，可重做 $redoable 份$tail")
-                LogStore.add(
-                    "[作业] ${acc.display}：未交 $unsent 份，可重做 $redoable 份$tail"
-                )
+                check(knownCourses.isNotEmpty()) { "未读到课程，请刷新重试" }
+                val scope = knownCourses.filter { filter.isEmpty() || it.key in filter }
+                check(scope.isNotEmpty()) { "所选课程不在当前账号的课程列表中，请重新选择课程" }
+                val hw = HomeworkApi(session)
+                val found = linkedMapOf<String, HomeworkItem>()
+                val completed = mutableListOf<HomeworkItem>()
+                val problems = mutableListOf<String>()
+                if (filter.size > scope.size) problems += "有 ${filter.size - scope.size} 门所选课程不在当前课程列表中"
+                var pages = 0
+                fun publish() {
+                    allItems = found.values.sortedWith(compareBy({ !it.unsubmitted }, { it.course.title }))
+                    applyFilter()
+                }
+                // 第一轮只读取列表。每页返回后即可打开未交作业，不等待其他课程、成绩或题型。
+                scope.forEachIndexed { i, course ->
+                    if (acc.id != Settings.studyAccountId) return@launch
+                    status("正在读取作业 ${i + 1}/${scope.size}：${course.title}")
+                    try {
+                        hw.list(course) { items ->
+                            if (acc.id != Settings.studyAccountId) throw CancellationException("账号已切换")
+                            pages++
+                            for (item in items) {
+                                if (item.isPendingReview) continue
+                                if (item.unsubmitted) found[item.key] = item
+                                else if (item.submitted) completed += item
+                            }
+                            publish()
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        problems += "${course.title}：${e.message ?: "列表读取失败"}"
+                    }
+                }
+                // 状态补充不能阻塞首屏，也不能因摘要缺失就隐藏作业。
+                val pending = completed + found.values
+                pending.forEachIndexed { i, item ->
+                    if (acc.id != Settings.studyAccountId) return@launch
+                    status("已读取 ${pending.size} 份作业，正在补充成绩和题型 ${i + 1}/${pending.size}")
+                    val r = hw.resolve(item.course, item.workId)
+                    if (acc.id != Settings.studyAccountId) return@launch
+                    when {
+                        !r.readable -> {
+                            problems += "${item.title}：${r.message}"
+                            found[item.key] = item
+                        }
+                        item.unsubmitted && r.types?.choiceCount == 0 -> found.remove(item.key)
+                        item.submitted -> {
+                            val scored = item.copy(score = r.score, redoable = r.redoable, answerId = r.answerId)
+                            if (scored.score.isNotBlank() && !scored.belowFull) return@forEachIndexed
+                            found[item.key] = scored
+                        }
+                        else -> return@forEachIndexed
+                    }
+                    publish()
+                }
+                if (acc.id != Settings.studyAccountId) return@launch
+                if (problems.isEmpty()) {
+                    cache = ListCache(acc.id, scope.map { it.key }.toSet(), allItems, System.currentTimeMillis())
+                    updateEmptyState()
+                    status("共 ${allItems.size} 份需要处理的作业：未交 ${allItems.count { it.unsubmitted }} 份，可重做 ${allItems.count { it.redoable }} 份")
+                } else {
+                    val label = if (pages == 0) "读取失败" else "部分数据未读全"
+                    val text = "$label（${problems.size} 处）：${problems.first()}。请刷新重试。"
+                    if (allItems.isEmpty()) showEmpty(text) else status(text)
+                    if (allItems.isEmpty()) status("")
+                    LogStore.add("[作业] ${acc.display}：$text", false)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                setBusy(false, "")
-                showEmpty("读取失败：${e.message ?: e.javaClass.simpleName}")
-                Toast.makeText(requireContext(), "读取作业失败", Toast.LENGTH_SHORT).show()
+                val text = "读取失败：${e.message ?: e.javaClass.simpleName}"
+                if (allItems.isEmpty()) showEmpty(text)
+                status(if (allItems.isEmpty()) "" else text)
+            } finally {
+                if (isActive) setBusy(false, "")
             }
         }
-    }
-
-    /** 扫描题型；扫描失败就保持原样（宁可多显示，也不误伤） */
-    private suspend fun withScan(
-        api: HomeworkApi,
-        item: HomeworkItem,
-        doHomeWorkUrl: String?
-    ): HomeworkItem {
-        if (doHomeWorkUrl.isNullOrBlank()) return item
-        val scan = runCatching { api.scanChoices(doHomeWorkUrl) }.getOrNull() ?: return item
-        return item.copy(
-            choiceCount = scan.choiceCount,
-            questionCount = scan.total,
-            allChoice = scan.allChoice,
-            scanned = true
-        )
     }
 
     // ------------------------------------------------------------ 课程过滤
@@ -286,8 +276,7 @@ class HomeworkFragment : Fragment() {
 
     /** 课程完整清单（缓存里的所有课程，不只是有作业的） */
     private fun allKnownCourses(): List<HomeworkCourse> =
-        StudyCourseStore.load(accountId)?.courses.orEmpty()
-            .map { HomeworkCourse(it.courseId, it.clazzId, it.cpi, it.title) }
+        knownCourses
 
     private fun updateFilterButton() {
         val bb = _b ?: return
@@ -312,11 +301,12 @@ class HomeworkFragment : Fragment() {
      */
     private fun showCourseFilter() {
         val ctx = context ?: return
+        if (accountId != Settings.studyAccountId) return refreshAccount()
 
         val cached = allKnownCourses()
         val courses = (cached + allItems.map { it.course }).distinctBy { it.key }
         if (courses.isEmpty()) {
-            Toast.makeText(ctx, "还没有课程列表，先到「刷课」页获取课程", Toast.LENGTH_SHORT).show()
+            Toast.makeText(ctx, "尚未读取到课程，请刷新作业列表", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -346,33 +336,16 @@ class HomeworkFragment : Fragment() {
         val dialog = builder.create()
         dialog.show()
 
-        // 「确定」：只按用户勾的结果保存，**不再和课程总数比较**。
-        // 之前写的是 if (sel.size == courses.size) emptySet()，用户只勾一门、
-        // 而候选恰好只有一门时就会被判成「全部」。
-        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE)?.setOnClickListener {
-            val sel = picked.toSet()
-            Settings.homeworkCourseFilter = sel
+        val ownerId = accountId
+        fun select(keys: Set<String>) {
             dialog.dismiss()
-            applyFilter()
-            updateEmptyState()
-            status(
-                when {
-                    sel.isEmpty() -> "未选择课程：已按全部课程显示 ${adapter.itemCount} 份作业"
-                    sel.size == 1 -> "已选 1 门课程「${courses.first { it.key == sel.first() }.title}」，" +
-                        "共 ${adapter.itemCount} 份作业（下次只刷新这门）"
-                    else -> "已选 ${sel.size} 门课程，共 ${adapter.itemCount} 份作业（下次只刷新这些）"
-                }
-            )
+            if (ownerId != Settings.studyAccountId || ownerId != accountId) return refreshAccount()
+            if (keys == current) return
+            Settings.homeworkCourseFilter = keys
+            load(force = false)
         }
-
-        // 「全部课程」：显式清空，语义明确
-        dialog.getButton(android.content.DialogInterface.BUTTON_NEUTRAL)?.setOnClickListener {
-            Settings.homeworkCourseFilter = emptySet()
-            dialog.dismiss()
-            applyFilter()
-            updateEmptyState()
-            status("已切回全部课程，共 ${adapter.itemCount} 份作业")
-        }
+        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener { select(picked.toSet()) }
+        dialog.getButton(android.content.DialogInterface.BUTTON_NEUTRAL).setOnClickListener { select(emptySet()) }
     }
 
     // ------------------------------------------------------------ UI
@@ -425,19 +398,23 @@ class HomeworkFragment : Fragment() {
     }
 
     private fun openDetail(item: HomeworkItem) {
+        if (redoJob?.isActive == true) return
+        if (accountId != Settings.studyAccountId) return refreshAccount()
+        if (allItems.none { it === item }) return
+        launchDetail(item)
+    }
+
+    private fun launchDetail(item: HomeworkItem) {
         val ctx = context ?: return
-        startActivity(
+        detailLauncher.launch(
             Intent(ctx, HomeworkDetailActivity::class.java).apply {
+                putExtra(HomeworkDetailActivity.EXTRA_ACCOUNT_ID, accountId)
                 putExtra(HomeworkDetailActivity.EXTRA_WORK_ID, item.workId)
                 putExtra(HomeworkDetailActivity.EXTRA_COURSE_ID, item.course.courseId)
                 putExtra(HomeworkDetailActivity.EXTRA_CLASS_ID, item.course.clazzId)
                 putExtra(HomeworkDetailActivity.EXTRA_CPI, item.course.cpi)
                 putExtra(HomeworkDetailActivity.EXTRA_COURSE_TITLE, item.course.title)
                 putExtra(HomeworkDetailActivity.EXTRA_TITLE, item.title)
-                putExtra(HomeworkDetailActivity.EXTRA_ALL_CHOICE, item.allChoice)
-                putExtra(HomeworkDetailActivity.EXTRA_SCANNED, item.scanned)
-                putExtra(HomeworkDetailActivity.EXTRA_CHOICE_COUNT, item.choiceCount)
-                putExtra(HomeworkDetailActivity.EXTRA_QUESTION_COUNT, item.questionCount)
             }
         )
     }
@@ -446,6 +423,9 @@ class HomeworkFragment : Fragment() {
 
     private fun confirmRedo(item: HomeworkItem) {
         val ctx = context ?: return
+        if (accountId != Settings.studyAccountId) return refreshAccount()
+        if (allItems.none { it === item }) return
+        val ownerId = accountId
         val scoreText = if (item.score.isNotBlank()) "当前成绩 ${item.score} 分。" else ""
         MaterialAlertDialogBuilder(ctx)
             .setTitle("重做作业")
@@ -454,53 +434,61 @@ class HomeworkFragment : Fragment() {
                     "确定重做《${item.title}》吗？"
             )
             .setNegativeButton("取消", null)
-            .setPositiveButton("重做") { _, _ -> doRedo(item) }
+            .setPositiveButton("重做") { _, _ -> doRedo(item, ownerId) }
             .show()
     }
 
-    private fun doRedo(item: HomeworkItem) {
-        val hw = api
-        if (hw == null) {
-            Toast.makeText(requireContext(), "还没读取完列表，稍后再试", Toast.LENGTH_SHORT).show()
-            return
-        }
+    private fun doRedo(item: HomeworkItem, ownerId: String) {
+        if (ownerId != accountId || ownerId != Settings.studyAccountId) return refreshAccount()
+        if (allItems.none { it === item }) return
         if (item.answerId.isBlank()) {
             Toast.makeText(requireContext(), "缺少作答记录 id，先点「刷新作业列表」", Toast.LENGTH_SHORT).show()
             return
         }
         if (redoJob?.isActive == true) return
-        val acc = AccountStore.get(Settings.studyAccountId) ?: return
+        val acc = AccountStore.get(ownerId) ?: return
+        loadJob?.cancel()
+        b.btnHomeworkFilter.isEnabled = false
         setBusy(true, "正在重做《${item.title}》…")
         redoJob = viewLifecycleOwner.lifecycleScope.launch {
             try {
+                val (session, err) = SignEngine.sessionFor(acc)
+                val hw = HomeworkApi(checkNotNull(session) { err.ifBlank { "请重新登录" } })
+                if (ownerId != Settings.studyAccountId) return@launch
+                cache = null
                 val r = hw.redo(item.course, item.workId, item.answerId)
+                if (ownerId != Settings.studyAccountId) return@launch
                 if (!r.ok) {
-                    setBusy(false, "")
+                    status("重做失败：${r.message}")
                     Toast.makeText(requireContext(), "重做失败：${r.message}", Toast.LENGTH_LONG).show()
                     return@launch
                 }
                 LogStore.add("[作业] ${acc.display}：重做 ${item.course.title}《${item.title}》")
-                cacheAt = 0L
                 Toast.makeText(requireContext(), "已重做，正在打开…", Toast.LENGTH_SHORT).show()
                 load(force = true)
-                openDetail(item)
+                if (!isHidden) launchDetail(item)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                setBusy(false, "")
+                status("重做失败，请刷新作业列表")
                 Toast.makeText(
                     requireContext(),
                     "重做失败：${e.message ?: e.javaClass.simpleName}",
                     Toast.LENGTH_LONG
                 ).show()
+            } finally {
+                if (isActive) {
+                    _b?.btnHomeworkFilter?.isEnabled = true
+                    if (loadJob?.isActive != true) setBusy(false, "")
+                }
             }
         }
     }
 
+    private data class ListCache(val accountId: String, val courses: Set<String>, val items: List<HomeworkItem>, val at: Long)
+
     private companion object {
         const val CACHE_MS = 10 * 60 * 1000L
-        var cacheAccountId = ""
-        var cacheAt = 0L
-        var cacheItems: List<HomeworkItem> = emptyList()
+        var cache: ListCache? = null
     }
 }
