@@ -5,6 +5,12 @@ import com.xxt.sign.net.get
 import com.xxt.sign.net.postForm
 import com.xxt.sign.study.RequestLimiter
 import kotlinx.coroutines.Dispatchers
+import com.xxt.sign.net.exec
+import okhttp3.FormBody
+import okhttp3.Request
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
@@ -28,7 +34,8 @@ data class HomeworkResolve(
 data class HomeworkSubmit(
     val ok: Boolean,
     val message: String,
-    val answerId: String = ""
+    val answerId: String = "",
+    val uncertain: Boolean = false
 )
 
 /**
@@ -51,7 +58,7 @@ class HomeworkApi(private val session: CxSession) {
     private val limiter = RequestLimiter(500L, 250L)
 
     /** 先交付已确认的页面。后续页失败时，调用方保留前面的数据并标记本次不完整。 */
-    suspend fun list(course: HomeworkCourse, onPage: (List<HomeworkItem>) -> Unit) {
+    suspend fun list(course: HomeworkCourse, untilWorkId: String? = null, onPage: (List<HomeworkItem>) -> Unit) {
         val seen = mutableSetOf<String>()
         var page = 1
         var total = 1
@@ -69,9 +76,28 @@ class HomeworkApi(private val session: CxSession) {
             if (page == 1) total = data.pages ?: 1
             else check(data.pages == null || data.pages == total) { "作业页数已变化，请刷新" }
             onPage(items)
+            if (untilWorkId != null && items.any { it.workId == untilWorkId }) return
             page++
         }
     }
+
+    /** 交卷后只核对列表状态，绝不自动重发。 */
+    suspend fun currentItem(course: HomeworkCourse, workId: String): HomeworkItem? {
+        var found: HomeworkItem? = null
+        try {
+            list(course, workId) { page ->
+                found = page.firstOrNull { it.workId == workId }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return null
+        }
+        return found
+    }
+
+    suspend fun confirmedSubmitted(course: HomeworkCourse, workId: String): Boolean =
+        currentItem(course, workId)?.let { it.submitted || it.isPendingReview } == true
 
     /** 打开作业状态页，解析出 doHomeWork 地址 */
     suspend fun resolve(course: HomeworkCourse, workId: String): HomeworkResolve =
@@ -116,21 +142,8 @@ class HomeworkApi(private val session: CxSession) {
                 "Accept" to "application/json, text/javascript, */*; q=0.01"
             )
             val resp = runCatching { c.get(url, headers) }.getOrNull()
-                ?: return@withContext HomeworkSubmit(false, "网络请求失败，稍后重试")
-            if (resp.code != 200 || resp.body.isBlank()) {
-                return@withContext HomeworkSubmit(false, "重做失败（HTTP ${resp.code}）")
-            }
-            val json = runCatching { JSONObject(resp.body) }.getOrNull()
-                ?: return@withContext HomeworkSubmit(false, "重做返回不是 JSON：${resp.body.take(120)}")
-            val status: Boolean = when (val s: Any? = json.opt("status")) {
-                is Boolean -> s
-                is Number -> s.toInt() != 0
-                is String -> s == "1" || s.equals("true", ignoreCase = true)
-                else -> false
-            }
-            val msg = json.optString("msg").trim()
-            if (status) HomeworkSubmit(true, msg.ifBlank { "已重做" })
-            else HomeworkSubmit(false, msg.ifBlank { "重做失败" })
+            ?: return@withContext HomeworkSubmit(false, "重做结果未确认，请刷新核对", uncertain = true)
+        parseWriteResponse(resp.code, resp.body, "重做")
         }
 
     /** 先原样打开「开始答题 / 继续答题」入口。新作业的入口可能还没有作答编号。 */
@@ -182,7 +195,8 @@ class HomeworkApi(private val session: CxSession) {
     suspend fun submit(
         form: Map<String, String>,
         tempSave: Boolean,
-        referer: String = ""
+        referer: String = "",
+        repeatedAnswerField: String? = null
     ): HomeworkSubmit =
         withContext(Dispatchers.IO) {
             limiter.acquire()
@@ -193,29 +207,41 @@ class HomeworkApi(private val session: CxSession) {
             body["tempSave"] = tempSave.toString()
             val headers = LinkedHashMap(SUBMIT_HEADERS)
             if (referer.isNotBlank()) headers["Referer"] = referer
-            val resp = runCatching { c.postForm(url, body, headers) }.getOrNull()
-                ?: return@withContext HomeworkSubmit(false, "网络请求失败，稍后重试")
-            if (resp.code != 200 || resp.body.isBlank()) {
-                return@withContext HomeworkSubmit(false, "提交失败（HTTP ${resp.code}）")
+        currentCoroutineContext().ensureActive()
+        val resp = try {
+            if (repeatedAnswerField == null) c.postForm(url, body, headers)
+            else {
+                val encoded = FormBody.Builder()
+                body.forEach { (key, value) ->
+                    if (key == repeatedAnswerField && value.isNotEmpty())
+                        value.forEach { encoded.add(key, it.toString()) }
+                    else encoded.add(key, value)
+                }
+                val request = Request.Builder().url(url).post(encoded.build())
+                headers.forEach { (key, value) -> request.header(key, value) }
+                c.exec(request.build())
             }
-            if (looksLoggedOut(resp.body)) {
-                return@withContext HomeworkSubmit(false, "会话已失效，请到账号页重新登录")
-            }
-            val json = runCatching { JSONObject(resp.body) }.getOrNull()
-                ?: return@withContext HomeworkSubmit(false, "提交返回不是 JSON：${resp.body.take(120)}")
-            val status = json.optString("status").trim()
-            val msg = json.optString("msg").trim()
-            val answerId = HomeworkParser.validAnswerId(json.optString("answerId"))
-            if (msg.contains("验证") || json.optInt("status") == 202) {
-                HomeworkSubmit(false, msg.ifBlank { "提交需要验证码，请到网页端完成" })
-            } else if (msg.contains("无效作答") || msg.contains("作答无效")) {
-                HomeworkSubmit(false, msg)
-            } else if (status == "1" || status.equals("true", ignoreCase = true)) {
-                HomeworkSubmit(true, msg.ifBlank { if (tempSave) "已暂存" else "提交成功" }, answerId)
-            } else {
-                HomeworkSubmit(false, msg.ifBlank { "提交失败" })
-            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return@withContext HomeworkSubmit(false, "网络中断，请核对结果", uncertain = true)
         }
+        parseWriteResponse(resp.code, resp.body, if (tempSave) "暂存" else "交卷")
+    }
+
+    private fun parseWriteResponse(code: Int, body: String, action: String): HomeworkSubmit {
+        if (looksLoggedOut(body)) return HomeworkSubmit(false, "登录已失效，请重新登录")
+        val json = runCatching { JSONObject(body) }.getOrNull()
+        if (code != 200 || json == null || !json.has("status")) {
+            return HomeworkSubmit(false, "${action}结果未确认（HTTP $code）", uncertain = true)
+        }
+        val msg = json.optString("msg").trim()
+        val status = json.optString("status").trim().lowercase()
+        if (status !in setOf("1", "true") || Regex("验证|无效|失败|异常|错误|未成功|拒绝|过期").containsMatchIn(msg)) {
+            return HomeworkSubmit(false, msg.ifBlank { "${action}未成功（$status）" })
+        }
+        return HomeworkSubmit(true, msg.ifBlank { "${action}成功" }, HomeworkParser.validAnswerId(json.optString("answerId")))
+    }
 
     private fun listUrl(course: HomeworkCourse, page: Int): String =
         "$MOOC_ANS/work/task-list?courseId=${course.courseId}" +

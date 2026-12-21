@@ -6,13 +6,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
 
-/**
- * 账号存储。
- *
- * 这里有两道防护，因为「一堆账号被静默清空」是不可接受的失败模式：
- *  1. 解析失败时把原始内容备份到另一个 key，而不是静默返回空列表（否则下一次写入就把账号全覆盖了）；
- *  2. persist 默认拒绝把非空账号覆盖成空列表，只有显式删除才允许。
- */
+/** 读档失败时保留原记录、禁止写入，避免随后添加账号覆盖旧数据。 */
 object AccountStore {
 
     private lateinit var sp: SharedPreferences
@@ -20,83 +14,78 @@ object AccountStore {
     private val _accounts = MutableStateFlow<List<Account>>(emptyList())
     val accounts: StateFlow<List<Account>> = _accounts
 
+    var locked = false
+        private set
+
     fun init(c: Context) {
         sp = c.getSharedPreferences("xxt_prefs", Context.MODE_PRIVATE)
         val raw = sp.getString(KEY_ACCOUNTS, "[]") ?: "[]"
-        val loaded = try {
-            val arr = JSONArray(raw)
-            (0 until arr.length()).map { Account.from(arr.getJSONObject(it)) }
-        } catch (e: Exception) {
-            // 读档失败不要直接丢：先把原始内容备份到别的 key，再继续。
-            // （旧实现在这里静默返回空列表，一旦接着发生一次写入，用户账号就全没了）
-            runCatching { sp.edit().putString(KEY_BACKUP, raw).apply() }
-            LogStore.add(
-                "[严重] 账号数据解析失败（原始长度 ${raw.length}）：${e.message}。" +
-                    "原始内容已备份到 $KEY_BACKUP",
-                false
-            )
-            emptyList()
-        }
-        _accounts.value = loaded
-
-        // Account.from() 会给缺字段的老账号补出 schild / deviceModel，
-        // 但那是内存里的值——必须立刻回写，否则每次启动都重新生成一个新设备标识，
-        // 反而变成“同一账号天天换设备”。
-        if (loaded.isNotEmpty() && needsUpgrade(raw)) {
-            persist(loaded)
-            LogStore.add("[存储] 已为 ${loaded.size} 个账号补全设备标识", true)
+        locked = false
+        try {
+            val arr = JSONArray(AccountVault.decrypt(raw))
+            val loaded = (0 until arr.length()).map { Account.from(arr.getJSONObject(it)) }
+            _accounts.value = loaded
+            if (loaded.isNotEmpty() && !AccountVault.isEncrypted(raw)) {
+                check(persist(loaded))
+            }
+            val backup = sp.getString(KEY_BACKUP, null)
+            if (!backup.isNullOrBlank() && !AccountVault.isEncrypted(backup)) {
+                sp.edit().putString(KEY_BACKUP, AccountVault.encrypt(backup)).apply()
+            }
+        } catch (_: Exception) {
+            locked = true
+            _accounts.value = emptyList()
+            LogStore.add("账号存储暂时不可用，原数据已保留。请解锁设备后重启应用。", false)
         }
     }
-
-    /** 存盘数据里是否有账号缺 schild / deviceModel */
-    private fun needsUpgrade(raw: String): Boolean = runCatching {
-        val arr = JSONArray(raw)
-        (0 until arr.length()).any {
-            val o = arr.getJSONObject(it)
-            o.optString("schild").isBlank() || o.optString("deviceModel").isBlank()
-        }
-    }.getOrDefault(false)
 
     /** 是否存在读档失败备份（可在界面提示用户） */
     fun hasCorruptBackup(): Boolean =
-        !(sp.getString(KEY_BACKUP, "") ?: "").isBlank()
+        locked || !sp.getString(KEY_BACKUP, null).isNullOrBlank()
 
-    private fun persist(list: List<Account>, allowEmpty: Boolean = false) {
-        if (list.isEmpty() && !allowEmpty) {
-            val prev = runCatching {
-                JSONArray(sp.getString(KEY_ACCOUNTS, "[]") ?: "[]").length()
-            }.getOrDefault(0)
-            if (prev > 0) {
-                // 该路径不应发生：把它当成 bug 拦截，并留下现场
-                LogStore.add("[严重] 拒绝把 $prev 个账号覆盖成空列表（疑似 bug，已阻止）", false)
-                return
-            }
+    private fun persist(list: List<Account>, allowEmpty: Boolean = false): Boolean {
+        if (locked || (list.isEmpty() && !allowEmpty && _accounts.value.isNotEmpty())) return false
+        val encoded = try {
+            AccountVault.encrypt(JSONArray(list.map { it.toJson() }).toString())
+        } catch (_: Exception) {
+            LogStore.add("无法加密账号数据，原记录已保留", false)
+            return false
         }
-
-        val before = _accounts.value.size
-        val arr = JSONArray()
-        list.forEach { arr.put(it.toJson()) }
-        sp.edit().putString(KEY_ACCOUNTS, arr.toString()).apply()
+        sp.edit().putString(KEY_ACCOUNTS, encoded).apply()
         _accounts.value = list
-        if (before != list.size) {
-            LogStore.add("[存储] 账号数 $before → ${list.size}", true)
-        }
+        return true
     }
 
+    /** 仅在凭据已验证、账号未变更且身份一致时提交。返回空串表示成功。 */
     @Synchronized
-    fun upsert(a: Account) {
+    fun saveLogin(original: Account?, verified: Account): String {
+        if (!verified.hasSession || verified.status != Account.Status.VALID) return "登录尚未确认，请重新登录"
         val list = _accounts.value.toMutableList()
-        val i = list.indexOfFirst { it.id == a.id }
-        // 存副本，确保新列表与旧列表内容确实不同，StateFlow 才会因为内容变化而发射
-        val stored = a.copy()
-        if (i >= 0) list[i] = stored else list.add(stored)
-        persist(list)
+        val index = list.indexOfFirst { it.id == verified.id }
+        if (original != null) {
+            if (original.id != verified.id || index < 0 || list[index] != original) return "账号已删除或变更，请重新打开"
+            if (original.phone != verified.phone || (original.uid.isNotBlank() && original.uid != verified.uid))
+                return "登录身份与原账号不符，未保存"
+        } else if (index >= 0) return "账号已存在，请使用重新登录"
+        if (list.any { it.id != verified.id && (it.phone == verified.phone || it.uid == verified.uid) })
+            return "账号已存在，请在原账号上重新登录"
+        val saved = verified.copy(name = verified.name.ifBlank {
+            original?.takeIf { it.uid == verified.uid }?.name.orEmpty()
+        })
+        if (index >= 0) list[index] = saved else list.add(saved)
+        return if (persist(list)) "" else "账号保存失败，请解锁设备后重试"
     }
 
     /** 异步任务只更新自己读取的版本，不能恢复已删除的账号或覆盖新登录。 */
     @Synchronized
-    fun updateIfCurrent(original: Account, updated: Account) {
-        if (original.id == updated.id && _accounts.value.any { it == original }) upsert(updated)
+    fun updateIfCurrent(original: Account, updated: Account): Boolean {
+        val list = _accounts.value.toMutableList()
+        val index = list.indexOf(original)
+        if (index < 0 || original.id != updated.id || original.phone != updated.phone) return false
+        if (original.uid.isNotBlank() && original.uid != updated.uid) return false
+        if (original == updated) return true
+        list[index] = updated.copy()
+        return persist(list)
     }
 
     @Synchronized
@@ -106,9 +95,10 @@ object AccountStore {
 
     /** 只有用户显式删除才允许把列表写空 */
     @Synchronized
-    fun remove(id: String) {
-        persist(_accounts.value.filterNot { it.id == id }, allowEmpty = true)
+    fun remove(id: String): Boolean {
+        if (!persist(_accounts.value.filterNot { it.id == id }, allowEmpty = true)) return false
         Settings.clearFaceObjectId(id)
+        return true
     }
 
     /**
@@ -119,7 +109,7 @@ object AccountStore {
      */
     fun get(id: String): Account? = _accounts.value.firstOrNull { it.id == id }?.copy()
 
-    /** 读档失败标记：仅在 init 解析失败时用于提示，不阻塞写入 */
+    /** 保留旧版备份键；备份与主记录分别加密。 */
     private const val KEY_BACKUP = "accounts_corrupt_backup"
 
     private const val KEY_ACCOUNTS = "accounts"

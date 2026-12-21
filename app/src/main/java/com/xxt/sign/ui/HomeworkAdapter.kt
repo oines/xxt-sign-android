@@ -22,9 +22,15 @@ class HomeworkAdapter(
     private val items = mutableListOf<HomeworkItem>()
 
     fun submit(list: List<HomeworkItem>) {
+        val diff = androidx.recyclerview.widget.DiffUtil.calculateDiff(object : androidx.recyclerview.widget.DiffUtil.Callback() {
+            override fun getOldListSize() = items.size
+            override fun getNewListSize() = list.size
+            override fun areItemsTheSame(old: Int, new: Int) = items[old].key == list[new].key
+            override fun areContentsTheSame(old: Int, new: Int) = items[old] === list[new]
+        })
         items.clear()
         items.addAll(list)
-        notifyDataSetChanged()
+        diff.dispatchUpdatesTo(this)
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH =

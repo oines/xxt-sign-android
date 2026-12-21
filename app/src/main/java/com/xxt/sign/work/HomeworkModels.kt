@@ -83,7 +83,10 @@ data class HomeworkQuestion(
     /** 由当前页表单确定的答题字段名。 */
     val answerField: String = "",
     val answerId: String = "",
-    val pageUrl: String = ""
+    val pageUrl: String = "",
+    val totalKnown: Boolean = true,
+    val repeatedAnswerField: Boolean = false,
+    val valuesKnown: Boolean = true
 ) {
     /** 选择题（单选 / 多选 / 判断）才能在这里作答 */
     val isChoice: Boolean get() = type == 0 || type == 1 || type == 3

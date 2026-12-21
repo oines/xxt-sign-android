@@ -9,19 +9,18 @@ import com.xxt.sign.study.StudyApi
 import com.xxt.sign.study.StudyCheckStore
 import com.xxt.sign.study.StudyCourse
 import com.xxt.sign.study.CourseRunQueue
-import com.xxt.sign.CourseAutomationService
+import com.xxt.sign.net.Http
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 「做题」页的独立运行器：只扫章节测验，不碰视频。
@@ -31,6 +30,12 @@ import java.util.concurrent.ConcurrentHashMap
 object QuizRunManager {
 
     data class State(
+        val accountId: String = "",
+        val paper: String = "",
+        val editable: Boolean = false,
+        val writing: Boolean = false,
+        val storeOnly: Boolean = false,
+        val completed: Set<String> = emptySet(),
         val running: Boolean = false,
         val finished: Boolean = false,
         val status: String = "就绪",
@@ -40,13 +45,14 @@ object QuizRunManager {
         val currentChapterId: String = "",
         val doneCourses: Int = 0,
         val totalCourses: Int = 0,
+        val totalChapters: Int = 0,
         val submitted: Int = 0,
         val needsHuman: Int = 0,
         val failed: Int = 0,
         /** 当前卷子第几题 / 共几题 */
         val questionIndex: Int = 0,
         val questionTotal: Int = 0,
-        /** 0-100，按课程 + 当前卷题目数平滑推进 */
+        /** 按所选章节数计算，整章完成后再更新到下一章。 */
         val percent: Int = 0,
         /** "courseKey#chapterId" -> 已提交 / 需人工 / 未完成 */
         val chapterResults: Map<String, String> = emptyMap(),
@@ -64,397 +70,274 @@ object QuizRunManager {
         val searching: Boolean = false,
         /** 用户手改过的答案 qid -> value */
         val overrides: Map<String, String> = emptyMap()
-    )
+    ) {
+        fun canEdit(key: String) = running && editable && key.isNotEmpty() && paper == key
+    }
 
     fun chapterResultKey(courseKey: String, chapterId: String): String = "$courseKey#$chapterId"
 
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
 
-    private var scope: CoroutineScope? = null
     private var job: Job? = null
+    private var calls: QuizCalls? = null
+    private var generation = 0L
+    private var skip = false
+    private var submit = false
 
-    @Volatile
-    private var runId = 0
+    fun isRunning() = state.value.running
 
-    /** 引擎在 IO 线程读、UI 在主线程写，用并发 map */
-    private val answerOverrides = ConcurrentHashMap<String, String>()
-
-    /** 用户点「下一题」：只跳过当前拟人停留，不影响后续节奏 */
-    @Volatile
-    private var skipWaitRequested = false
-
-    /** 用户点「提前交卷」：中断剩余题目与等待，直接提交当前答案 */
-    @Volatile
-    private var submitRequested = false
-
-    fun isRunning(): Boolean = job?.isActive == true
-
-    /** 详情页「下一题」：跳过当前题剩余停留时间 */
-    fun skipWait() {
-        if (isRunning()) skipWaitRequested = true
+    @Synchronized
+    private fun change(id: Long, block: (State) -> State) {
+        val s = state.value
+        if (id != generation || !s.running || s.accountId != Settings.studyAccountId)
+            throw CancellationException("做题任务已失效")
+        _state.value = block(s)
     }
 
-    /** 详情页「提前交卷」：不再答后面的题，使用当前答案立即提交 */
-    fun submitNow() {
-        if (!isRunning()) return
-        submitRequested = true
-        skipWaitRequested = true
+    @Synchronized
+    fun setAnswerOverride(paper: String, qid: String, value: String) {
+        val s = state.value
+        if (!s.canEdit(paper) || s.accountId != Settings.studyAccountId) return
+        fun update(q: QuizQuestionLive) = if (q.paper == paper && q.qid == qid)
+            q.copy(answer = value, source = "手动") else q
+        // 空字符串表示明确留空，缺少键才表示采用原答案。
+        _state.value = s.copy(overrides = s.overrides + (qid to value),
+            questions = s.questions.map(::update), detail = s.detail?.let(::update))
     }
 
-    internal fun shouldSubmitNow(): Boolean = submitRequested
-
-    private fun consumeSkipWait(): Boolean {
-        val requested = skipWaitRequested
-        skipWaitRequested = false
-        return requested
+    @Synchronized
+    fun skipWait(paper: String, qid: String): Boolean {
+        val s = state.value
+        if (!s.canEdit(paper) || s.detail?.qid != qid || s.waitLabel != "本题停留" ||
+            s.waitUntil <= System.currentTimeMillis()) return false
+        skip = true
+        return true
     }
 
-    /** 引擎的等待：可被「下一题」/「提前交卷」提前打断 */
-    private suspend fun waitOrSkip(ms: Long) {
-        val end = System.currentTimeMillis() + ms.coerceAtLeast(0L)
+    @Synchronized
+    fun submitNow(paper: String): Boolean {
+        val s = state.value
+        if (!s.canEdit(paper) || submit) return false
+        submit = true
+        _state.value = s.copy(editable = false, waitUntil = 0, waitSeconds = 0)
+        return true
+    }
+
+    private suspend fun waitOrSkip(id: Long, ms: Long) {
+        val end = android.os.SystemClock.elapsedRealtime() + ms
         while (true) {
-            if (submitRequested || consumeSkipWait()) return
-            val left = end - System.currentTimeMillis()
-            if (left <= 0L) return
-            delay(left.coerceAtMost(200L).coerceAtLeast(1L))
-        }
-    }
-
-    /** 做题页用户切换选项：只影响当前这一份卷子的提交值 */
-    fun setAnswerOverride(qid: String, value: String) {
-        if (qid.isBlank()) return
-        if (value.isBlank()) {
-            answerOverrides.remove(qid)
-        } else {
-            answerOverrides[qid] = value
-        }
-        val s = _state.value
-        val d = s.detail
-        if (d != null && d.qid == qid) {
-            _state.value = s.copy(
-                detail = d.copy(answer = value, source = "手动"),
-                overrides = answerOverrides.toMap()
-            )
-        } else {
-            _state.value = s.copy(overrides = answerOverrides.toMap())
+            currentCoroutineContext().ensureActive()
+            synchronized(this) {
+                if (generation != id) throw CancellationException()
+                if (submit || skip) {
+                    skip = false
+                    return
+                }
+            }
+            val left = end - android.os.SystemClock.elapsedRealtime()
+            if (left <= 0) return
+            delay(left.coerceAtMost(200))
         }
     }
 
     @Synchronized
-    fun start(
-        accountId: String,
-        courses: List<StudyCourse>,
-        /** course.key -> 选中的章节 id；为空 map 表示整门课都做 */
-        chapterSelection: Map<String, Set<String>> = emptyMap()
-    ) {
-        if (job?.isActive == true) return
-        if (accountId.isBlank() || courses.isEmpty()) return
-
-        // 只跑用户勾了章节的课程；兼容不传选择的情况（整门课）
-        val runCourses = courses.filter {
-            chapterSelection.isEmpty() || !chapterSelection[it.key].isNullOrEmpty()
-        }
-        if (runCourses.isEmpty()) return
-
-        // 测验任务独占执行期间，停止刷课队列和其后台体检服务。
+    fun start(accountId: String, courses: List<StudyCourse>, chapterSelection: Map<String, Set<String>>): Boolean {
+        if (isRunning() || accountId.isBlank() || accountId != Settings.studyAccountId) return false
+        val selected = chapterSelection.mapValues { it.value.toSet() }
+        val plan = courses.distinctBy { it.key }.filter { !selected[it.key].isNullOrEmpty() }
+        if (plan.isEmpty()) return false
         CourseRunQueue.pauseAll()
-        CourseAutomationService.stop(App.ctx)
-
-        val id = ++runId
-        answerOverrides.clear()
-        skipWaitRequested = false
-        submitRequested = false
-        _state.value = State(
-            running = true,
-            status = "准备中…",
-            totalCourses = runCourses.size
-        )
-
-        val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        scope = newScope
-        job = newScope.launch {
+        val id = ++generation
+        val requests = QuizCalls()
+        calls = requests
+        _state.value = State(accountId = accountId, running = true, storeOnly = Settings.quizStoreOnly,
+            status = "准备中…", totalCourses = plan.size,
+            totalChapters = plan.sumOf { selected.getValue(it.key).size })
+        job = CoroutineScope(Dispatchers.IO).launch {
             try {
-                val account = AccountStore.get(accountId)
-                    ?: throw IllegalStateException("账号不存在，请重新选择")
-                _state.value = _state.value.copy(status = "正在登录 ${account.display}…")
-
-                val (session, err) = SignEngine.sessionFor(account)
-                if (session == null) throw IllegalStateException("登录失败：$err")
-
-                val studyApi = StudyApi(session)
-                val engine = buildEngine(session)
-                val runner = QuizAutoRunner(
-                    accountId = accountId,
-                    studyApi = studyApi,
-                    workApi = WorkApi(session),
-                    engine = engine,
-                    onChapter = { course, chapter ->
-                        if (id == runId) {
-                            _state.value = _state.value.copy(
-                                currentCourseKey = course.key,
-                                currentChapter = chapter.title,
-                                currentChapterId = chapter.id,
-                                questionIndex = 0,
-                                questionTotal = 0,
-                                status = "正在做题：${course.title} · ${chapter.title}"
-                            )
+                val account = AccountStore.get(accountId) ?: error("账号不存在")
+                val (session, err) = SignEngine.sessionFor(account, requests)
+                checkNotNull(session) { err }
+                currentCoroutineContext().ensureActive()
+                val engine = buildEngine(session, id, requests)
+                val runner = QuizAutoRunner(StudyApi(session)) { work ->
+                    change(id) {
+                        skip = false
+                        submit = false
+                        it.clearPaper().copy(paper = "$id:${work.key}", currentChapter = work.chapterTitle,
+                            currentChapterId = work.chapterId, status = "做题：${work.courseTitle} · ${work.chapterTitle}")
+                    }
+                    try {
+                        engine.run(work).also { result ->
+                            if (result.outcome != QuizOutcome.SUBMITTED && result.outcome != QuizOutcome.SAVED) {
+                                LogStore.add("[做题] ${work.chapterTitle}：${result.message}", result.outcome.completed)
+                            }
                         }
-                    },
-                    onResult = { course, chapter, result ->
-                        if (id == runId) {
-                            // 「提前交卷」只作用于当前这一份卷子：本卷结束后清掉标志，
-                            // 否则下一份卷子会被误判成也要立刻交卷，整个做题进程看起来就“终止”了。
-                            submitRequested = false
-                            skipWaitRequested = false
-                            if (result.submitted) {
-                                // 交卷成功后立刻落缓存，章节状态变蓝、复选框熄灭，不用等下一次检查
-                                StudyCheckStore.markQuizDone(accountId, course.key, chapter.id)
+                    } finally {
+                        change(id) { it.clearPaper().copy(status = "正在核对剩余测验…") }
+                    }
+                }
+                val counts = mutableMapOf<QuizOutcome, Int>()
+                var missing = 0
+                var finishedChapters = 0
+                fun summary(): String = buildList {
+                    counts.forEach { (outcome, n) -> add("${outcome.label} $n 份") }
+                    if (finishedChapters > 0) add("已完成 $finishedChapters 章")
+                    if (missing > 0) add("未读全 $missing 章")
+                }.joinToString("，")
+                for ((index, course) in plan.withIndex()) {
+                    change(id) { it.copy(currentCourse = course.title, currentCourseKey = course.key,
+                        status = "读取测验（${index + 1}/${plan.size}）：${course.title}") }
+                    runner.runSelected(course, selected.getValue(course.key)) { chapter, result ->
+                        change(id) { s ->
+                            if (result.error.isNotBlank()) missing++
+                            if (result.finished) finishedChapters++
+                            result.papers.values.forEach { counts[it] = counts.getOrDefault(it, 0) + 1 }
+                            if (result.papers.isNotEmpty()) {
+                                StudyCheckStore.setQuizProgress(accountId, course.key, chapter, result.papers.size,
+                                    result.papers.values.count { it.completed })
                             }
-                            val label = when {
-                                result.submitted -> "已提交"
-                                result.message.contains("提交失败") -> "提交失败"
-                                result.needsHuman -> "需人工"
-                                else -> "未完成"
-                            }
-                            _state.value = _state.value.copy(
-                                chapterResults = _state.value.chapterResults +
-                                    (chapterResultKey(course.key, chapter.id) to label)
-                            )
+                            val key = chapterResultKey(course.key, chapter)
+                            s.copy(chapterResults = s.chapterResults + (key to result.label),
+                                completed = if (result.complete) s.completed + key else s.completed,
+                                submitted = counts.getOrDefault(QuizOutcome.SUBMITTED, 0),
+                                needsHuman = counts.getOrDefault(QuizOutcome.HUMAN, 0),
+                                failed = counts.getOrDefault(QuizOutcome.FAILED, 0) + missing,
+                                percent = (s.chapterResults.size + 1) * 100 / s.totalChapters,
+                                status = summary())
                         }
                     }
-                )
-
-                var submitted = 0
-                var human = 0
-                var failed = 0
-                var done = 0
-
-                for (course in runCourses) {
-                    if (id != runId) return@launch
-                    _state.value = _state.value.copy(
-                        currentCourse = course.title,
-                        currentCourseKey = course.key,
-                        currentChapter = "",
-                        currentChapterId = "",
-                        questionIndex = 0,
-                        questionTotal = 0,
-                        detail = null,
-                        waitSeconds = 0,
-                        waitUntil = 0L,
-                        waitLabel = "", searching = false,
-                        status = "正在做题（${done + 1}/${runCourses.size}）：${course.title}"
-                    )
-
-                    val pass = runCatching {
-                        runner.patrol(
-                            courses = listOf(course),
-                            maxCourses = 1,
-                            maxQuizzes = 80,
-                            maxChaptersPerCourse = 400,
-                            chapterSelection = chapterSelection
-                        )
-                    }.getOrElse { e ->
-                        failed++
-                        LogStore.add("[做题] ${course.title} 出错：${e.message ?: e.javaClass.simpleName}", false)
-                        QuizAutoRunner.Pass(emptyList(), 1, 0, 0)
-                    }
-
-                    val courseSubmitted = pass.results.count { it.submitted }
-                    submitted += courseSubmitted
-                    human += pass.pendingHuman
-                    failed += pass.results.count { !it.submitted && !it.needsHuman }
-
-                    done++
-                    _state.value = _state.value.copy(
-                        doneCourses = done,
-                        submitted = submitted,
-                        needsHuman = human,
-                        failed = failed,
-                        currentChapter = "",
-                        currentChapterId = "",
-                        questionIndex = 0,
-                        questionTotal = 0,
-                        detail = null,
-                        waitSeconds = 0,
-                        waitUntil = 0L,
-                        waitLabel = "", searching = false,
-                        percent = if (runCourses.isEmpty()) 0 else done * 100 / runCourses.size,
-                        status = "已完成 $done/${runCourses.size} 门，提交 $submitted 份" +
-                            if (human > 0) "，$human 份需人工" else ""
-                    )
+                    change(id) { it.copy(doneCourses = index + 1) }
                 }
-
-                if (id == runId) {
-                    _state.value = _state.value.copy(
-                        running = false,
-                        finished = true,
-                        currentCourse = "",
-                        currentCourseKey = "",
-                        currentChapter = "",
-                        currentChapterId = "",
-                        questionIndex = 0,
-                        questionTotal = 0,
-                        detail = null,
-                        waitSeconds = 0,
-                        waitUntil = 0L,
-                        waitLabel = "", searching = false,
-                        percent = 100,
-                        status = "做题完成：提交 $submitted 份" +
-                            if (human > 0) "，$human 份需人工处理" else ""
-                    )
-                    LogStore.add(
-                        "[做题] 完成：${runCourses.size} 门课，提交 $submitted 份" +
-                            if (human > 0) "，$human 份需人工" else "",
-                        failed == 0 && human == 0
-                    )
-                }
-            } catch (e: CancellationException) {
-                if (id == runId) {
-                    _state.value = _state.value.copy(
-                        running = false,
-                        finished = true,
-                        currentCourse = "",
-                        currentCourseKey = "",
-                        currentChapter = "",
-                        currentChapterId = "",
-                        questionIndex = 0,
-                        questionTotal = 0,
-                        status = "已停止"
-                    )
-                }
-                throw e
+                val ok = missing == 0 && counts.keys.all { it.completed || it == QuizOutcome.SAVED }
+                val message = (if (ok) "做题完成：" else "做题结束，需核对：") + summary()
+                change(id) { it.end(message) }
+                LogStore.add("[做题] $message", ok)
             } catch (e: Exception) {
-                if (id == runId) {
-                    _state.value = _state.value.copy(
-                        running = false,
-                        finished = true,
-                        currentCourse = "",
-                        currentCourseKey = "",
-                        currentChapter = "",
-                        currentChapterId = "",
-                        questionIndex = 0,
-                        questionTotal = 0,
-                        status = "出错：${e.message ?: e.javaClass.simpleName}"
-                    )
+                synchronized(this@QuizRunManager) {
+                    if (id == generation && isRunning()) {
+                        val reason = if (e is CancellationException) "已停止" else "做题失败：${e.message}"
+                        _state.value = state.value.end(reason)
+                    }
                 }
-                LogStore.add("[做题] 出错：${e.message}", false)
+            } finally {
+                requests.cancel()
             }
         }
+        return true
     }
+
+    private fun State.clearPaper() = copy(paper = "", editable = false, writing = false, overrides = emptyMap(),
+        currentChapter = "", currentChapterId = "", questionIndex = 0, questionTotal = 0,
+        detail = null, waitSeconds = 0, waitUntil = 0L, waitLabel = "", searching = false)
+
+    private fun State.end(reason: String) = clearPaper().copy(running = false, finished = true,
+        currentCourse = "", currentCourseKey = "", status = reason)
 
     @Synchronized
     fun stop(reason: String = "用户停止") {
         if (!isRunning()) return
-        runId++
+        generation++
         job?.cancel()
+        calls?.cancel()
+        calls = null
         job = null
-        scope?.cancel()
-        scope = null
-        _state.value = _state.value.copy(
-            running = false,
-            finished = true,
-            currentCourse = "",
-            currentCourseKey = "",
-            currentChapter = "",
-            currentChapterId = "",
-            questionIndex = 0,
-            questionTotal = 0,
-            detail = null,
-            waitSeconds = 0,
-            waitUntil = 0L,
-            waitLabel = "", searching = false,
-            status = reason
-        )
-        LogStore.add("[做题] $reason", false)
+        val note = if (state.value.writing) "，请核对已发出的请求" else ""
+        _state.value = state.value.end(reason + note)
+        LogStore.add("[做题] $reason$note", false)
     }
 
-    private fun buildEngine(session: com.xxt.sign.net.CxSession): QuizEngine = QuizEngine(
-        api = WorkApi(session),
-        answers = AnswerProvider(
-            provider = Settings.quizProvider,
-            endpoint = Settings.quizEndpoint,
-            token = Settings.quizToken,
-            llm = buildLlm()
-        ),
-        config = QuizConfig(
-            storeOnly = Settings.quizStoreOnly,
-            perQuestionMinSec = Settings.quizPerQuestionMin,
-            perQuestionMaxSec = Settings.quizPerQuestionMax,
-            submitWaitMinSec = Settings.quizSubmitWaitMin,
-            submitWaitMaxSec = Settings.quizSubmitWaitMax,
-            gapSeconds = Settings.quizGapSeconds,
-            fontThreshold = Settings.quizFontThreshold,
-            hitThreshold = Settings.quizHitThreshold,
-            llmFallback = Settings.quizLlmFallback
-        ),
-        decoderFactory = { b64 ->
-            FontBytes.decode(b64)?.let { bytes ->
-                FontDecoder(
-                    source = AndroidGlyphSource(App.ctx, bytes),
-                    references = AndroidReferenceFonts.list(App.ctx),
-                    size = 16,
-                    fixedThreshold = Settings.quizFontThreshold
-                )
-            }
-        },
-        sleeper = { ms -> waitOrSkip(ms) },
-        log = { msg, ok -> LogStore.add(msg, ok) },
-        onStep = { index, total ->
-            val s = _state.value
-            if (s.running && s.totalCourses > 0) {
-                val base = s.doneCourses * 100f / s.totalCourses
-                val span = 100f / s.totalCourses
-                val fraction = if (total > 0) index.toFloat() / total else 0f
-                _state.value = s.copy(
-                    questionIndex = index,
-                    questionTotal = total,
-                    percent = (base + span * fraction).toInt().coerceIn(0, 100)
-                )
-            }
-        },
-        onQuestion = { q ->
-            val s = _state.value
-            if (s.running) {
-                val searching = q.source == "识别中"
-                // 同一道题会回调两次：先「识别中」（题干/选项），再「查完答案」补大模型结果。
-                // 第二次必须替换历史里的同一题，否则详情页切回去还会看到旧的「识别中」。
-                val history = if (s.questions.lastOrNull()?.qid == q.qid) {
-                    s.questions.dropLast(1) + q
-                } else {
-                    (s.questions + q).takeLast(100)
-                }
-                _state.value = s.copy(
-                    detail = q,
-                    questions = history,
-                    searching = searching,
-                    waitSeconds = if (searching) 0 else q.waitSeconds,
-                    waitUntil = if (searching) 0L else System.currentTimeMillis() + q.waitSeconds * 1000L,
-                    waitLabel = if (searching) "识别中" else "本题停留"
-                )
-            }
-        },
-        onSubmitWait = { seconds ->
-            val s = _state.value
-            if (s.running) {
-                _state.value = s.copy(
-                    searching = false,
-                    waitSeconds = seconds,
-                    waitUntil = System.currentTimeMillis() + seconds * 1000L,
-                    waitLabel = "提交前等待"
-                )
-            }
-        },
-        shouldSubmitNow = { submitRequested },
-        overrideAnswer = { qid -> answerOverrides[qid] }
-    )
+    @Synchronized
+    fun accountChanged(accountId: String) {
+        if (state.value.accountId == accountId) return
+        stop("账号已切换，做题已停止")
+        _state.value = State(accountId = accountId)
+    }
 
-    /** 大模型只在开关打开且填了 key 时启用，和巡检一致 */
-    private fun buildLlm(): LlmClient? {
+    private fun buildEngine(session: com.xxt.sign.net.CxSession, id: Long, requests: QuizCalls): QuizEngine {
+        val client = Http.base.newBuilder().eventListener(requests).build()
+        return QuizEngine(
+            api = WorkApi(session),
+            answers = AnswerProvider(
+                provider = Settings.quizProvider,
+                endpoint = Settings.quizEndpoint,
+                token = Settings.quizToken,
+                client = client,
+                llm = buildLlm(client)
+            ),
+            config = QuizConfig(
+                storeOnly = state.value.storeOnly,
+                perQuestionMinSec = Settings.quizPerQuestionMin,
+                perQuestionMaxSec = Settings.quizPerQuestionMax,
+                submitWaitMinSec = Settings.quizSubmitWaitMin,
+                submitWaitMaxSec = Settings.quizSubmitWaitMax,
+                gapSeconds = Settings.quizGapSeconds,
+                fontThreshold = Settings.quizFontThreshold,
+                hitThreshold = Settings.quizHitThreshold,
+                llmFallback = Settings.quizLlmFallback
+            ),
+            decoderFactory = { b64 ->
+                FontBytes.decode(b64)?.let { bytes ->
+                    FontDecoder(
+                        source = AndroidGlyphSource(App.ctx, bytes),
+                        references = AndroidReferenceFonts.list(App.ctx),
+                        size = 16,
+                        fixedThreshold = Settings.quizFontThreshold
+                    )
+                }
+            },
+            sleeper = { ms -> waitOrSkip(id, ms) },
+            onStep = { index, total ->
+                change(id) {
+                    val fraction = (index - 1).toFloat() / total.coerceAtLeast(1)
+                    val progress = ((it.chapterResults.size + fraction) * 100 / it.totalChapters).toInt()
+                    it.copy(questionIndex = index, questionTotal = total, percent = maxOf(it.percent, progress))
+                }
+            },
+            onQuestion = { raw ->
+                change(id) { s ->
+                    val searching = raw.source == "识别中"
+                    val manual = s.overrides[raw.qid]
+                    val q = raw.copy(paper = s.paper, answer = manual ?: raw.answer,
+                        source = if (manual != null) "手动" else raw.source)
+                    val last = s.questions.lastOrNull()
+                    val history = if (last?.paper == q.paper && last.qid == q.qid)
+                        s.questions.dropLast(1) + q else (s.questions + q).takeLast(100)
+                    skip = false
+                    s.copy(detail = q, questions = history, editable = !submit,
+                        searching = searching, waitSeconds = q.waitSeconds,
+                        waitUntil = if (searching) 0L else System.currentTimeMillis() + q.waitSeconds * 1000L,
+                        waitLabel = if (searching) "识别中" else "本题停留")
+                }
+            },
+            onSubmitWait = { seconds ->
+                change(id) {
+                    skip = false
+                    it.copy(searching = false, waitSeconds = seconds,
+                        waitUntil = System.currentTimeMillis() + seconds * 1000L, waitLabel = "提交前等待")
+                }
+            },
+            shouldSubmitNow = { synchronized(this) { id != generation || submit } },
+            overrides = { state.value.overrides },
+            lockAnswers = {
+                var snapshot = emptyMap<String, String>()
+                change(id) {
+                    snapshot = it.overrides
+                    it.copy(editable = false, writing = true, waitSeconds = 0, waitUntil = 0,
+                        status = if (it.storeOnly) "正在暂存…" else "正在交卷并核对结果…")
+                }
+                snapshot
+            }
+        )
+    }
+
+    private fun buildLlm(client: okhttp3.OkHttpClient): LlmClient? {
         if (!Settings.quizLlmEnabled) return null
         val key = Settings.quizLlmKey.trim()
         if (key.isEmpty()) return null
         return LlmClient(
+            http = OkHttpLlmHttp(client),
             apiKey = key,
             baseUrl = Settings.quizLlmBaseUrl,
             model = Settings.quizLlmModel,

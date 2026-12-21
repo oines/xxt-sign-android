@@ -45,15 +45,18 @@ object LogStore {
         logFile = File(ctx.filesDir, "runtime.log")
     }
 
+    private val phonePattern = Regex("""(?<!\d)(1\d{2})\d{4}(\d{4})(?!\d)""")
+
     @Synchronized
     fun add(text: String, ok: Boolean = true) {
-        Log.i(TAG, text)
+        val safe = phonePattern.replace(text) { it.groupValues[1] + "****" + it.groupValues[2] }
+        Log.i(TAG, safe)
         // 直接改 value 会丢并发写入：两个协程同时读到同一份旧列表，后写的那个覆盖先写的
         val list = _items.value.toMutableList()
-        list.add(0, Item(System.currentTimeMillis(), text, ok))
+        list.add(0, Item(System.currentTimeMillis(), safe, ok))
         while (list.size > 500) list.removeAt(list.size - 1)
         _items.value = list
-        appendToFile(text)
+        appendToFile(safe)
     }
 
     /** 追加一行到文件；任何异常都吞掉 —— 写日志绝不能影响主流程 */

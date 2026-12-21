@@ -2,6 +2,8 @@ package com.xxt.sign.work
 
 import com.xxt.sign.core.LogStore
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlin.random.Random
 
@@ -53,26 +55,31 @@ class QuizEngine(
     private val onSubmitWait: (Int) -> Unit = {},
     /** 用户点了「提前交卷」：中断剩余题目/等待，直接用当前答案提交 */
     private val shouldSubmitNow: () -> Boolean = { false },
-    /** 用户手改的答案；提交前按 qid 覆盖自动答案 */
-    private val overrideAnswer: (String) -> String? = { null }
+    private val overrides: () -> Map<String, String> = { emptyMap() },
+    private val lockAnswers: () -> Map<String, String> = overrides
 ) {
 
     /** 页面里出现这些字样又没解析出题目 → 大概率是硬阻塞 */
     private val hardBlocks = listOf("人脸", "人脸识别", "captcha", "滑块", "签到码", "扫码")
 
     suspend fun run(job: WorkJob): QuizResult {
+        currentCoroutineContext().ensureActive()
         awaitGap()
 
         val html = try {
             api.fetch(job)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
             return result(job, false, 0, 0, "拉取失败：${e.message ?: e.javaClass.simpleName}")
         }
 
+        currentCoroutineContext().ensureActive()
         val page = WorkParser.parse(html)
         if (page.submitted) {
             log("[测验] ${job.chapterTitle} · ${page.title} 已经交过卷，跳过", true)
-            return result(job, false, 0, page.questionCount, "已经交过卷，跳过")
+            return result(job, false, 0, page.questionCount, "已经交过卷，跳过", outcome = QuizOutcome.ALREADY)
         }
         if (page.questions.isEmpty()) {
             val blocked = hardBlocks.firstOrNull { html.contains(it, ignoreCase = true) }
@@ -85,6 +92,9 @@ class QuizEngine(
             }
             log("[测验] ${job.chapterTitle} · ${page.title} 没解析到题目", false)
             return result(job, false, 0, page.questionCount, "没解析到题目")
+        }
+        if (page.questions.size != page.questionCount || page.questions.distinctBy { it.qid }.size != page.questions.size) {
+            return result(job, false, 0, page.questionCount, "试卷题目不完整，未提交")
         }
 
         val decoder = page.fontBase64?.let { b64 -> runCatching { decoderFactory(b64) }.getOrNull() }
@@ -111,9 +121,10 @@ class QuizEngine(
 
         val totalQuestions = page.questions.size
         for ((index, q) in page.questions.withIndex()) {
+            currentCoroutineContext().ensureActive()
             if (shouldSubmitNow()) break
 
-            runCatching { onStep(index + 1, totalQuestions) }
+            onStep(index + 1, totalQuestions)
             val stem = decode(decoder, q.stem)
             val opts = q.options.map { it.copy(text = decode(decoder, it.text).text) }
             val decodedQ = q.copy(stem = stem.text, options = opts)
@@ -228,13 +239,13 @@ class QuizEngine(
         }
 
         val total = page.questions.size
-        fun manualAnswer(q: WorkQuestion): String? =
-            runCatching { overrideAnswer(q.qid) }.getOrNull()?.takeIf { it.isNotBlank() }
+        fun merged(values: Map<String, String>): Map<String, String> =
+            page.questions.mapNotNull { q ->
+                (values[q.qid] ?: submitAnswers[q.qid])?.takeIf { it.isNotBlank() }?.let { q.qid to it }
+            }.toMap()
 
-        val hasManualAnswer = page.questions.any { manualAnswer(it) != null }
         val manualSubmit = shouldSubmitNow()
-
-        if (submitAnswers.isEmpty() && !hasManualAnswer) {
+        if (merged(overrides()).isEmpty()) {
             log("[测验] ${job.chapterTitle} · ${page.title} 一题都没答上，不交白卷", false)
             return result(
                 job, false, 0, total,
@@ -244,27 +255,20 @@ class QuizEngine(
             )
         }
 
-        // 提交前先记一次「已作答次数」基线：提交后回查没增加，就说明服务端其实没落库。
-        // 只是辅助判定，网络失败不阻止提交。
-        val beforeTimes = if (!config.storeOnly) {
-            runCatching { api.recordList(job).times }.getOrNull()
-        } else {
-            null
-        }
+        // 原始页面已在本轮读取，使用同一页的记录次数作为基线。
+        val beforeTimes = RecordParser.parseList(html).times
 
         // 答完到提交之间再等一段；这段期间用户还可以在详情里改选项。
         // 用户点「提前交卷」时不等待，也不显示提交前倒计时。
         if (!manualSubmit) {
             val submitWaitMs = randomBetween(config.submitWaitMinSec, config.submitWaitMaxSec)
-            runCatching { onSubmitWait(((submitWaitMs + 999) / 1000).toInt()) }
+            onSubmitWait(((submitWaitMs + 999) / 1000).toInt())
             sleeper(submitWaitMs)
         }
 
-        // 用户手改的答案覆盖自动答案（多选/判断也按页面需要的值存）
-        val finalAnswers = LinkedHashMap(submitAnswers)
-        page.questions.forEach { q ->
-            manualAnswer(q)?.let { finalAnswers[q.qid] = it }
-        }
+        currentCoroutineContext().ensureActive()
+        val manual = lockAnswers()
+        val finalAnswers = merged(manual)
         if (finalAnswers.isEmpty()) {
             log("[测验] ${job.chapterTitle} · ${page.title} 没有可提交的答案，不交白卷", false)
             return result(job, false, 0, total, "没有可提交的答案，这卷没交", outcomes)
@@ -275,34 +279,39 @@ class QuizEngine(
         val hitRate = if (total > 0) finalAnswers.size.toFloat() / total else 0f
 
         val submit = try {
-            api.submit(job, page, finalAnswers, config.storeOnly)
+            currentCoroutineContext().ensureActive()
+            // 将用户明确清空的字段一并写回，避免原表单里先前暂存的值被保留。
+            val cleared = manual.filterValues { it.isEmpty() }
+            api.submit(job, page, finalAnswers + cleared, config.storeOnly)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            lastFinishAt = System.currentTimeMillis()
-            return result(
-                job, false, finalAnswers.size, total,
-                "提交异常：${e.message}", outcomes, hitRate = hitRate
-            )
+            currentCoroutineContext().ensureActive()
+            SubmitResult(false, "请求中断，请核对记录", uncertain = true)
         }
         lastFinishAt = System.currentTimeMillis()
-
-        // 服务端可能返回 status=true 但实际没落库；提交后回查一次，次数没增加就改判失败。
+        currentCoroutineContext().ensureActive()
         var submitOk = submit.ok
-        var submitMessage = submit.message
+        val submitMessage = submit.message
         var score = ""
-        if (submitOk && !config.storeOnly) {
-            val rec = runCatching { api.recordList(job) }.getOrNull()
-            if (rec != null) {
-                val baseline = beforeTimes ?: 0
-                if (!rec.seen || rec.times <= baseline) {
-                    submitOk = false
-                    submitMessage = "服务端未记录本次作答（回查次数 ${rec.times}，提交前 $baseline）"
-                    log("[测验] ${job.chapterTitle} · ${page.title} 提交返回成功但回查不到，判定提交失败", false)
-                } else {
-                    score = rec.score
-                    val tail = if (rec.score.isBlank()) "" else "，最高 ${rec.score} 分"
-                    log("[测验] 回查：共 ${rec.times} 次$tail", true)
-                }
+        if (!config.storeOnly && (submitOk || submit.uncertain)) {
+            val rec = try {
+                api.recordList(job)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
             }
+            currentCoroutineContext().ensureActive()
+            if (rec == null || !rec.seen || rec.times <= beforeTimes || (submit.uncertain && beforeTimes == 0)) {
+                return result(job, false, finalAnswers.size, total, "交卷待确认，请核对作答记录",
+                    outcomes, hitRate, outcome = QuizOutcome.UNKNOWN)
+            }
+            submitOk = true
+            score = rec.score
+        } else if (submit.uncertain) {
+            return result(job, false, finalAnswers.size, total, "暂存待确认，请核对草稿",
+                outcomes, hitRate, outcome = QuizOutcome.UNKNOWN)
         }
 
         val mode = when {
@@ -324,7 +333,12 @@ class QuizEngine(
         log("[测验] ${job.chapterTitle} · ${page.title} $msg", submitOk && !low)
 
         return result(
-            job, submitOk, finalAnswers.size, total, msg, outcomes,
+            job, submitOk && !config.storeOnly, finalAnswers.size, total, msg, outcomes,
+            outcome = when {
+                !submitOk -> QuizOutcome.FAILED
+                config.storeOnly -> QuizOutcome.SAVED
+                else -> QuizOutcome.SUBMITTED
+            },
             hitRate = hitRate, score = score,
             fontReference = fontStats?.reference.orEmpty(),
             fontMean = fontStats?.mean ?: 0f,
@@ -350,31 +364,29 @@ class QuizEngine(
         total: Int,
         waitSeconds: Int
     ) {
-        runCatching {
-            onQuestion(
-                QuizQuestionLive(
-                    courseId = job.courseId,
-                    courseTitle = job.courseTitle,
-                    chapterId = job.chapterId,
-                    chapterTitle = job.chapterTitle,
-                    qid = q.qid,
-                    type = q.type,
-                    stem = stem,
-                    options = options,
-                    answer = answer,
-                    source = source,
-                    llmRaw = llmRaw,
-                    llmError = llmError,
-                    warning = warning,
-                    correctedStem = correctedStem,
-                    correctedOptions = correctedOptions,
-                    searchSummary = searchSummary,
-                    index = index,
-                    total = total,
-                    waitSeconds = waitSeconds
-                )
+        onQuestion(
+            QuizQuestionLive(
+                courseId = job.courseId,
+                courseTitle = job.courseTitle,
+                chapterId = job.chapterId,
+                chapterTitle = job.chapterTitle,
+                qid = q.qid,
+                type = q.type,
+                stem = stem,
+                options = options,
+                answer = answer,
+                source = source,
+                llmRaw = llmRaw,
+                llmError = llmError,
+                warning = warning,
+                correctedStem = correctedStem,
+                correctedOptions = correctedOptions,
+                searchSummary = searchSummary,
+                index = index,
+                total = total,
+                waitSeconds = waitSeconds
             )
-        }
+        )
     }
 
     private fun decode(decoder: FontDecoder?, text: String): FontDecoder.Decoded =
@@ -393,10 +405,12 @@ class QuizEngine(
         fontReference: String = "",
         fontMean: Float = 0f,
         fontMin: Float = 0f,
-        fontWeak: Int = 0
+        fontWeak: Int = 0,
+        outcome: QuizOutcome = if (needsHuman) QuizOutcome.HUMAN else QuizOutcome.FAILED
     ) = QuizResult(
         title = "${job.chapterTitle} · ${job.name.ifBlank { job.workId }}",
         submitted = submitted,
+        outcome = outcome,
         formal = !config.storeOnly,
         answered = answered,
         total = total,

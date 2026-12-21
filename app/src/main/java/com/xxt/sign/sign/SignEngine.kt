@@ -61,23 +61,42 @@ object SignEngine {
     suspend fun prepareSignAccount(acc: Account) = kotlinx.coroutines.withContext(Dispatchers.IO) { sessionFor(acc, readListener) }
 
     /** 保证拿到可用会话；返回 (session, 错误信息) */
-    suspend fun sessionFor(acc: Account, queryListener: okhttp3.EventListener? = null): Pair<CxSession?, String> {
+    suspend fun sessionFor(
+        acc: Account,
+        queryListener: okhttp3.EventListener? = null,
+        refreshProfile: Boolean = false
+    ): Pair<CxSession?, String> {
         // 在副本上干活：Store 里的实例保持旧值，回写时 StateFlow 才会因为内容变化而发射
         val work = acc.copy()
         val s = CxSession(work, queryListener)
-        val state = s.sessionState()
-        if (state == CxSession.Probe.UNAVAILABLE) return null to "暂时无法确认登录状态，请检查网络后重试"
+        val state = s.sessionState(refreshProfile)
         currentCoroutineContext().ensureActive()
+        if (state == CxSession.Probe.UNAVAILABLE) {
+            val message = "暂时无法确认登录状态，请检查网络后重试"
+            AccountStore.updateIfCurrent(acc, acc.copy(status = Account.Status.UNAVAILABLE, lastError = message))
+            return null to message
+        }
         return when (SessionGate.decide(work.authType, s.hasCookies(), state == CxSession.Probe.VALID)) {
-            SessionGate.Action.USE_SESSION -> s to ""
+            SessionGate.Action.USE_SESSION -> {
+                AccountStore.updateIfCurrent(acc, work)
+                s to ""
+            }
             SessionGate.Action.PASSWORD_LOGIN -> {
                 val err = s.login()
                 currentCoroutineContext().ensureActive()
-                AccountStore.updateIfCurrent(acc, work)
-                if (err.isEmpty()) s to "" else null to err
+                if (err.isNotEmpty()) {
+                    val failure = if (err.contains("网络") || err.contains("暂时无法确认"))
+                        Account.Status.UNAVAILABLE else Account.Status.EXPIRED
+                    AccountStore.updateIfCurrent(acc, acc.copy(status = failure, lastError = err))
+                    null to err
+                } else {
+                    AccountStore.updateIfCurrent(acc, work)
+                    s to ""
+                }
             }
             SessionGate.Action.GIVE_UP -> {
                 val err = SessionGate.reloginMessage(work.authType)
+                work.status = Account.Status.EXPIRED
                 work.lastError = err
                 AccountStore.updateIfCurrent(acc, work)
                 null to err
@@ -300,21 +319,19 @@ object SignEngine {
         }
     }
 
-    suspend fun loginAll(accounts: List<Account>, onEach: (Outcome) -> Unit): List<Outcome> {
-        val rs = accounts.map { acc ->
-            val (s, err) = sessionFor(acc)
-            if (s == null) Outcome(acc.id, acc.display, "登录失败：$err", false)
-            else Outcome(acc.id, acc.display, "会话正常（${acc.name}）", true)
+    suspend fun refreshAccount(acc: Account): Outcome {
+        val (session, error) = sessionFor(acc, refreshProfile = true)
+        if (session == null) return Outcome(acc.id, acc.display, error, false)
+        val saved = AccountStore.get(acc.id)
+        return when {
+            saved == null || saved.uid != session.uid -> Outcome(acc.id, acc.display, "账号已变更，请重试", false)
+            saved.status != Account.Status.VALID || saved.name != session.realName ->
+                Outcome(acc.id, acc.display, "资料未能更新，请重试", false)
+            saved.name.isBlank() -> Outcome(acc.id, saved.display, "登录有效，未读取到真实姓名", true)
+            else -> Outcome(acc.id, saved.display, "登录有效（${saved.name}）", true)
         }
-        rs.forEach(onEach)
-        return rs
     }
 
-    suspend fun checkAll(accounts: List<Account>): List<Outcome> = accounts.map { acc ->
-        val (s, err) = sessionFor(acc)
-        if (s == null) Outcome(acc.id, acc.display, "登录失败：$err", false)
-        else Outcome(acc.id, acc.display, "会话有效", true)
-    }
-
-
+    suspend fun checkAll(accounts: List<Account>): List<Outcome> =
+        accounts.map { refreshAccount(it) }
 }

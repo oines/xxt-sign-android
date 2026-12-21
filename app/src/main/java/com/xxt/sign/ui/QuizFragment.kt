@@ -32,6 +32,12 @@ import com.xxt.sign.study.StudyCourseStore
 import com.xxt.sign.work.QuizRunManager
 import com.xxt.sign.work.QuizService
 import com.xxt.sign.work.WorkQuestion
+import com.xxt.sign.work.QuizCalls
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -41,7 +47,7 @@ import kotlinx.coroutines.withContext
  * 「做题」页：只扫章节测验并自动作答，和刷课完全分开。
  *
  * 课程/章节列表与刷课页共用 [StudyCourseStore]/[StudyCheckStore]，
- * 但章节勾选单独存 [Settings.quizSelectedChapters]，互不影响。
+ * 勾选按账号保存，检查任务随账号或视图切换而取消。
  */
 class QuizFragment : Fragment() {
 
@@ -59,8 +65,21 @@ class QuizFragment : Fragment() {
     private var lastAccountId = Settings.studyAccountId
     private var loading = false
     private var checkingCount = 0
-    private var apiAccountId = ""
+    private var calls = QuizCalls()
     private var api: StudyApi? = null
+    private val apiLock = Mutex()
+    private val queries = mutableSetOf<Job>()
+    private var epoch = 0
+    private val busy get() = loading || items.any { it.loading || it.checking }
+    private fun query(block: suspend (Int) -> Unit) {
+        val batch = epoch
+        val job = viewLifecycleOwner.lifecycleScope.launch { block(batch) }
+        queries.removeAll { it.isCompleted }
+        if (!job.isCompleted) queries.add(job)
+    }
+
+    private fun current(batch: Int, account: Account) =
+        _b != null && batch == epoch && account.id == lastAccountId && account.id == Settings.studyAccountId
 
     /** 已确认过的做题参数：拿到通知权限后真正开始时用（和刷课页同样的流程） */
     private var pendingStart: (() -> Unit)? = null
@@ -77,7 +96,7 @@ class QuizFragment : Fragment() {
     private val selectAfterLoad = mutableSetOf<String>()
 
     private var lastActiveKey = ""
-    private var lastResultsSize = -1
+    private var lastResults = emptyMap<String, String>()
     private var lastRunning = false
 
     override fun onCreateView(
@@ -129,6 +148,7 @@ class QuizFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        resetApi()
         super.onDestroyView()
         _b = null
     }
@@ -146,10 +166,6 @@ class QuizFragment : Fragment() {
             if (lastAccountId.isNotBlank()) {
                 lastAccountId = ""
                 resetApi()
-                if (QuizRunManager.isRunning()) {
-                    QuizRunManager.stop("账号已切换，做题已停止")
-                    QuizService.stop(requireContext())
-                }
             }
             if (items.isNotEmpty()) {
                 items.clear()
@@ -167,11 +183,7 @@ class QuizFragment : Fragment() {
         if (lastAccountId != selected.id) {
             lastAccountId = selected.id
             resetApi()
-            if (QuizRunManager.isRunning()) {
-                QuizRunManager.stop("账号已切换，做题已停止")
-                QuizService.stop(requireContext())
-            }
-            restoreCachedCourses(selected, keepSelection = false)
+            restoreCachedCourses(selected)
         } else if (items.isEmpty()) {
             restoreCachedCourses(selected)
         }
@@ -179,11 +191,25 @@ class QuizFragment : Fragment() {
     }
 
     private fun resetApi() {
+        epoch++
+        queries.forEach { it.cancel() }
+        queries.clear()
+        calls.cancel()
+        calls = QuizCalls()
         api = null
-        apiAccountId = ""
+        pendingStart = null
+        loading = false
+        selectAfterLoad.clear()
+        checkingCount = 0
+        hideCheckProgress()
+        lastResults = emptyMap()
+        lastActiveKey = ""
+        lastRunning = false
+        items.indices.forEach { i -> items[i] = items[i].copy(loading = false, checking = false) }
+        _b?.btnQuizFetch?.text = "获取课程"
     }
 
-    private fun restoreCachedCourses(account: Account, keepSelection: Boolean = true) {
+    private fun restoreCachedCourses(account: Account) {
         val snapshot = StudyCourseStore.load(account.id)
         if (snapshot == null || snapshot.courses.isEmpty()) {
             items.clear()
@@ -195,16 +221,17 @@ class QuizFragment : Fragment() {
         }
 
         val cachedChecks = StudyCheckStore.load(account.id)
-        val stored = if (keepSelection) Settings.quizSelectedChapters else emptySet()
+        val stored = Settings.quizSelection(account.id)
         items.clear()
         items.addAll(snapshot.courses.map { course ->
             val chapters = snapshot.chapters[course.key].orEmpty()
-            val checks = cachedChecks[course.key].orEmpty()
+            val checks = cachedChecks[course.key].orEmpty().filterValues { !it.scanFailed }
             val prefix = course.key + "#"
             val selected = stored.asSequence()
                 .filter { it.startsWith(prefix) }
                 .map { it.substringAfterLast('#') }
-                .toSet()
+                .filter { id -> chapters.any { it.id == id && !it.finished } &&
+                    (checks[id]?.quizLeft ?: 1) > 0 }.toSet()
             QuizCourseItem(
                 course = course,
                 chapters = chapters.takeIf { it.isNotEmpty() || snapshot.chapters.containsKey(course.key) },
@@ -224,26 +251,28 @@ class QuizFragment : Fragment() {
             toast("先在「账号」页勾选做题账号")
             return
         }
-        if (loading) return
+        if (busy || QuizRunManager.isRunning()) return
         loading = true
         b.btnQuizFetch.isEnabled = false
         b.btnQuizFetch.text = "获取中…"
         b.tvQuizEmpty.visibility = View.GONE
 
-        viewLifecycleOwner.lifecycleScope.launch {
+        updateHeader()
+        query { batch ->
             val courses = withContext(Dispatchers.IO) {
                 runCatching { apiFor(account).getCourses() }
             }
 
+            if (!current(batch, account)) return@query
             loading = false
-            if (_b == null) return@launch
+            updateHeader()
             b.btnQuizFetch.text = "获取课程"
-            b.btnQuizFetch.isEnabled = true
+            b.btnQuizFetch.isEnabled = !busy && !QuizRunManager.isRunning()
 
             courses.onSuccess { list ->
                 if (list.isEmpty()) {
                     toast("没有拉到课程")
-                    updateHeader()
+                    b.tvQuizEmpty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
                     return@onSuccess
                 }
                 // 章节缓存是刷课页的，别因为这里刷新课程把它清掉
@@ -251,6 +280,7 @@ class QuizFragment : Fragment() {
                 StudyCourseStore.saveCourses(account.id, list, oldChapters)
                 applyCourses(list)
             }.onFailure {
+                b.tvQuizEmpty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
                 toast("获取课程失败：${it.message ?: it.javaClass.simpleName}")
                 updateHeader()
             }
@@ -279,17 +309,17 @@ class QuizFragment : Fragment() {
     }
 
     private fun persistSelection() {
-        if (lastAccountId.isBlank()) return
-        Settings.quizSelectedChapters = items.flatMap { item ->
+        if (lastAccountId.isBlank() || lastAccountId != Settings.studyAccountId) return
+        Settings.saveQuizSelection(lastAccountId, items.flatMap { item ->
             item.selectedChapters.map { "${item.course.key}#$it" }
-        }.toSet()
+        }.toSet())
     }
 
     // ------------------------------------------------------------ 展开 / 检查
 
     private fun onExpand(course: StudyCourse) {
         val index = items.indexOfFirst { it.course.key == course.key }
-        if (index < 0 || QuizRunManager.isRunning()) return
+        if (loading || index < 0 || QuizRunManager.isRunning()) return
         val item = items[index]
         if (item.expanded) {
             items[index] = item.copy(expanded = false)
@@ -307,7 +337,7 @@ class QuizFragment : Fragment() {
 
     private fun onRefreshCourse(course: StudyCourse) {
         val index = items.indexOfFirst { it.course.key == course.key }
-        if (index < 0 || QuizRunManager.isRunning()) return
+        if (loading || index < 0 || QuizRunManager.isRunning()) return
         val account = selectedAccount() ?: return
         StudyCheckStore.clearCourse(account.id, course.key)
         items[index] = items[index].copy(
@@ -315,7 +345,8 @@ class QuizFragment : Fragment() {
             chapters = null,
             checks = emptyMap(),
             failedChapters = emptySet(),
-            selectedChapters = emptySet()
+            selectedChapters = emptySet(),
+            chapterResults = emptyMap()
         )
         selectAfterLoad.remove(course.key)
         persistSelection()
@@ -331,25 +362,34 @@ class QuizFragment : Fragment() {
         items[index] = items[index].copy(loading = true)
         adapter.submit(items.toList())
 
-        viewLifecycleOwner.lifecycleScope.launch {
+        updateHeader()
+        query { batch ->
             val result = withContext(Dispatchers.IO) {
                 runCatching { apiFor(account).getChapters(course) }
             }
-            if (_b == null) return@launch
+            if (!current(batch, account)) return@query
             val now = items.indexOfFirst { it.course.key == course.key }
-            if (now < 0) return@launch
+            if (now < 0) return@query
             result.onSuccess { chapters ->
+                if (chapters.isEmpty()) {
+                    items[now] = items[now].copy(loading = false)
+                    selectAfterLoad.remove(course.key)
+                    adapter.submit(items.toList())
+                    updateHeader()
+                    toast("没有读取到章节，请刷新重试")
+                    return@query
+                }
                 items[now] = items[now].copy(loading = false, chapters = chapters)
                 StudyCourseStore.putChapters(account.id, course.key, chapters)
                 adapter.submit(items.toList())
                 if (checkAfter) {
-                    checkCourse(now) {
-                        if (selectAfterLoad.remove(course.key)) selectPendingChapters(now)
-                    }
+                    checkCourse(now)
                 }
             }.onFailure {
                 items[now] = items[now].copy(loading = false)
                 adapter.submit(items.toList())
+                selectAfterLoad.remove(course.key)
+                updateHeader()
                 toast("读取章节失败：${it.message ?: it.javaClass.simpleName}")
             }
         }
@@ -358,7 +398,7 @@ class QuizFragment : Fragment() {
     /**
      * 逐章检查任务点，拿到 quizTasks/quizDone。网络异常不写缓存，标「检查失败」。
      */
-    private fun checkCourse(index: Int, onDone: (() -> Unit)? = null) {
+    private fun checkCourse(index: Int) {
         if (QuizRunManager.isRunning()) return
         if (index !in items.indices) return
         val item = items[index]
@@ -373,17 +413,24 @@ class QuizFragment : Fragment() {
         checkingCount++
         showCheckProgress("检查章节测验：${course.title}", 0, chapters.size)
 
-        viewLifecycleOwner.lifecycleScope.launch {
-            val checks = items.getOrNull(index)?.checks?.toMutableMap() ?: mutableMapOf()
+        updateHeader()
+        query { batch ->
+            val checks = item.checks.filterValues {
+                !it.scanFailed && !it.notOpen && it.quizTasks > 0
+            }.toMutableMap()
             val failed = mutableSetOf<String>()
             var done = 0
 
             withContext(Dispatchers.IO) {
-                val studyApi = runCatching { apiFor(account) }.getOrNull()
+                val studyApi = runCatching { apiFor(account) }.getOrElse {
+                    if (it is CancellationException) throw it
+                    null
+                }
                 if (studyApi == null) {
-                    failed.addAll(chapters.filter { !it.finished }.map { it.id })
+                    failed.addAll(chapters.filter { !it.finished && it.id !in checks }.map { it.id })
                 } else {
                     for (ch in chapters) {
+                        currentCoroutineContext().ensureActive()
                         if (ch.finished || checks.containsKey(ch.id)) {
                             done++
                             continue
@@ -400,22 +447,25 @@ class QuizFragment : Fragment() {
                             }
                         done++
                         withContext(Dispatchers.Main) {
-                            if (_b != null) {
+                            if (current(batch, account)) {
                                 showCheckProgress("检查章节测验：${course.title}", done, chapters.size)
                             }
                         }
                     }
-                    StudyCheckStore.putCourse(account.id, course.key, checks)
+                    currentCoroutineContext().ensureActive()
+                    if (account.id == Settings.studyAccountId) StudyCheckStore.putCourse(account.id, course.key, checks)
                 }
             }
 
+            if (!current(batch, account)) return@query
+            val now = items.indexOfFirst { it.course.key == course.key }
             if (failed.isEmpty()) {
                 LogStore.add("[做题] 检查完成：${course.title} · ${chapters.size} 章", true)
             }
             hideCheckProgress()
-            finishCheck(index, checks, failed)
+            finishCheck(now, checks, failed)
             if (failed.isNotEmpty()) toast("${failed.size} 个章节检查失败，可点课程「刷新」重试")
-            onDone?.invoke()
+            if (selectAfterLoad.remove(course.key)) selectPendingChapters(now)
         }
     }
 
@@ -462,8 +512,9 @@ class QuizFragment : Fragment() {
 
     private fun onToggleCourse(course: StudyCourse, checked: Boolean) {
         val index = items.indexOfFirst { it.course.key == course.key }
-        if (index < 0 || QuizRunManager.isRunning()) return
+        if (loading || index < 0 || QuizRunManager.isRunning()) return
         if (!checked) {
+            selectAfterLoad.remove(course.key)
             items[index] = items[index].copy(selectedChapters = emptySet())
             commitSelection()
             return
@@ -478,12 +529,13 @@ class QuizFragment : Fragment() {
             toast("这门课没有章节")
             return
         }
-        checkCourse(index) { selectPendingChapters(index) }
+        selectAfterLoad.add(course.key)
+        checkCourse(index)
     }
 
     private fun onToggleChapter(course: StudyCourse, chapter: StudyChapter, checked: Boolean) {
         val index = items.indexOfFirst { it.course.key == course.key }
-        if (index < 0 || QuizRunManager.isRunning()) return
+        if (loading || index < 0 || QuizRunManager.isRunning()) return
         val item = items[index]
         items[index] = item.copy(
             selectedChapters = if (checked) item.selectedChapters + chapter.id
@@ -496,7 +548,7 @@ class QuizFragment : Fragment() {
         if (index !in items.indices) return
         val item = items[index]
         val pending = item.chapters.orEmpty().filter {
-            !it.finished && ((item.checks[it.id]?.quizLeft ?: 0) > 0 || it.id in item.failedChapters)
+            !it.finished && (item.checks[it.id]?.quizLeft ?: 0) > 0
         }
         items[index] = item.copy(selectedChapters = pending.map { it.id }.toSet())
         commitSelection()
@@ -511,6 +563,7 @@ class QuizFragment : Fragment() {
     private fun selectAll(selected: Boolean) {
         if (QuizRunManager.isRunning()) return
         if (!selected) {
+            selectAfterLoad.clear()
             for (i in items.indices) items[i] = items[i].copy(selectedChapters = emptySet())
             commitSelection()
             return
@@ -541,12 +594,16 @@ class QuizFragment : Fragment() {
             selectedCourses == 0 -> "课程（未选择章节）"
             else -> "课程（$selectedCourses 门 / $selectedChapters 章）"
         }
-        b.btnQuizStart.isEnabled = !QuizRunManager.isRunning() && selectedCourses > 0
-        b.btnQuizSelectAll.isEnabled = !QuizRunManager.isRunning() && items.isNotEmpty()
+        val running = QuizRunManager.isRunning()
+        b.btnQuizFetch.isEnabled = !running && !busy
+        b.btnQuizStart.isEnabled = !running && !busy && selectedCourses > 0
+        b.btnQuizSelectAll.isEnabled = !running && !busy && items.isNotEmpty()
+        b.btnQuizStop.isEnabled = running || busy
         b.btnQuizClear.isEnabled = !QuizRunManager.isRunning() && items.isNotEmpty()
     }
 
     private fun startQuiz() {
+        if (busy || QuizRunManager.isRunning()) return
         val account = selectedAccount()
         if (account == null) {
             toast("先在「账号」页勾选做题账号")
@@ -564,9 +621,9 @@ class QuizFragment : Fragment() {
         // 顺序很重要：先让 QuizRunManager 进入 running，服务里的 state 观察者
         // 才不会在启动瞬间看到 running=false 而立刻 stopSelf。
         val appCtx = requireContext().applicationContext
-        val begin = {
-            QuizRunManager.start(account.id, courses, selection)
-            QuizService.start(appCtx)
+        val begin: () -> Unit = {
+            if (!busy && account.id == Settings.studyAccountId &&
+                QuizRunManager.start(account.id, courses, selection)) QuizService.start(appCtx)
         }
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(
@@ -582,12 +639,20 @@ class QuizFragment : Fragment() {
     }
 
     private fun stopQuiz() {
+        if (busy) {
+            resetApi()
+            adapter.submit(items.toList())
+            updateHeader()
+            b.tvQuizStatus.text = "已停止检查"
+        }
         QuizRunManager.stop("用户停止做题")
         QuizService.stop(requireContext())
     }
 
     private fun render(state: QuizRunManager.State) {
         if (_b == null) return
+        if (lastAccountId != Settings.studyAccountId) refreshAccount()
+        if (state.accountId.isNotBlank() && state.accountId != Settings.studyAccountId) return
 
         b.tvQuizStatus.text = buildString {
             append(state.status)
@@ -608,25 +673,20 @@ class QuizFragment : Fragment() {
         }
         renderDetail(state)
 
-        b.btnQuizFetch.isEnabled = !state.running && !loading
-        b.btnQuizStop.isEnabled = state.running
-        b.btnQuizStart.isEnabled = !state.running && items.any { it.selectedChapters.isNotEmpty() }
-        b.btnQuizSelectAll.isEnabled = !state.running && items.isNotEmpty()
-        b.btnQuizClear.isEnabled = !state.running && items.isNotEmpty()
 
         val activeKey = if (state.running && state.currentCourseKey.isNotBlank()) {
             "${state.currentCourseKey}#${state.currentChapterId}"
         } else {
             ""
         }
-        val resultsChanged = state.chapterResults.size != lastResultsSize
+        val resultsChanged = state.chapterResults != lastResults
         val runningChanged = state.running != lastRunning
 
         if (items.isNotEmpty() &&
             (activeKey != lastActiveKey || resultsChanged || runningChanged)
         ) {
             lastActiveKey = activeKey
-            lastResultsSize = state.chapterResults.size
+            lastResults = state.chapterResults
             lastRunning = state.running
 
             // 交卷后 QuizRunManager 会立刻更新检查缓存；这里同步刷新，让章节变蓝、复选框变灰
@@ -653,10 +713,10 @@ class QuizFragment : Fragment() {
                     item.checks
                 } else {
                     item.checks.toMutableMap().apply {
-                        freshChecks.forEach { (id, check) -> if (containsKey(id)) put(id, check) }
+                        putAll(freshChecks)
                     }
                 }
-                val submittedIds = results.filterValues { it == "已提交" }.keys
+                val submittedIds = state.completed.filter { it.startsWith(prefix) }.map { it.substringAfterLast('#') }.toSet()
                 val newSelection = item.selectedChapters - submittedIds
                 if (newSelection.size != item.selectedChapters.size) selectionChanged = true
                 items[i] = item.copy(
@@ -715,14 +775,14 @@ class QuizFragment : Fragment() {
         Toast.makeText(requireContext(), msg, Toast.LENGTH_SHORT).show()
     }
 
-    private suspend fun apiFor(account: Account): StudyApi {
-        val cached = api
-        if (cached != null && apiAccountId == account.id) return cached
-        val (session, err) = SignEngine.sessionFor(account)
+    private suspend fun apiFor(account: Account): StudyApi = apiLock.withLock {
+        currentCoroutineContext().ensureActive()
+        api?.let { return@withLock it }
+        val listener = calls
+        val (session, err) = SignEngine.sessionFor(account, listener)
+        currentCoroutineContext().ensureActive()
         if (session == null) throw IllegalStateException("登录失败：$err")
-        return StudyApi(session).also {
-            api = it
-            apiAccountId = account.id
-        }
+        if (listener !== calls || Settings.studyAccountId != account.id) throw CancellationException()
+        StudyApi(session).also { api = it }
     }
 }

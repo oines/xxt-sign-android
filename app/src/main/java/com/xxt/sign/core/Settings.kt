@@ -295,22 +295,9 @@ object Settings {
 
     // -------------------------------------------------------- 章节测验
 
-    /**
-     * 挂机模式总开关：默认开启。
-     * 打开后前台服务会自动巡检课程、自动答题、自动交卷；关掉就只保留手动入口。
-     */
-    var quizAutoMode: Boolean
-        get() = sp.getBoolean("quizAutoMode", true)
-        set(v) = sp.edit().putBoolean("quizAutoMode", v).apply()
-
     /** 通用整型存取（巡检游标之类的小状态） */
     fun rawInt(key: String, def: Int): Int = sp.getInt(key, def)
     fun putRawInt(key: String, v: Int) = sp.edit().putInt(key, v).apply()
-
-    /** 是否已经向用户解释过"挂机会替你交卷" */
-    var quizAfkWarned: Boolean
-        get() = sp.getBoolean("quizAfkWarned", false)
-        set(v) = sp.edit().putBoolean("quizAfkWarned", v).apply()
 
     /** 文档任务点要不要自动完成（一次 GET 就完成，默认做） */
     var studyDocuments: Boolean
@@ -361,15 +348,10 @@ object Settings {
         get() = sp.getFloat("quizHitRate", 0.8f).coerceIn(0f, 1f)
         set(v) = sp.edit().putFloat("quizHitRate", v.coerceIn(0f, 1f)).apply()
 
-    /** 自动巡检测验的间隔（分钟） */
-    var quizPatrolMinutes: Int
+    /** 后台课程体检间隔（分钟） */
+    var courseSweepMinutes: Int
         get() = sp.getInt("quizPatrolMin", 10).coerceIn(1, 240)
         set(v) = sp.edit().putInt("quizPatrolMin", v.coerceIn(1, 240)).apply()
-
-    /** 上次自动巡检的时间戳，用来限速 */
-    var quizLastPatrolAt: Long
-        get() = sp.getLong("quizLastPatrol", 0L)
-        set(v) = sp.edit().putLong("quizLastPatrol", v).apply()
 
     /** 上次后台课程体检时间，与测验运行状态分开限速。 */
     var courseSweepLastAt: Long
@@ -476,15 +458,27 @@ object Settings {
             .putString("studyChapters", org.json.JSONArray(v.toList()).toString())
             .apply()
 
-    /** 已勾选要做题的章节，元素形如 "courseId:clazzId#chapterId" */
-    var quizSelectedChapters: Set<String>
-        get() = runCatching {
-            val arr = org.json.JSONArray(sp.getString("quizChapters", "[]"))
-            (0 until arr.length()).map { arr.getString(it) }.toSet()
-        }.getOrDefault(emptySet())
-        set(v) = sp.edit()
-            .putString("quizChapters", org.json.JSONArray(v.toList()).toString())
-            .apply()
+    /** 旧的全局勾选没有账号归属，不自动移交给当前账号。 */
+    fun quizSelection(accountId: String): Set<String> =
+        sp.getStringSet("quizChapters:$accountId", emptySet()).orEmpty().toSet()
+
+    fun saveQuizSelection(accountId: String, selection: Set<String>) {
+        if (accountId.isNotBlank()) sp.edit().putStringSet("quizChapters:$accountId", selection.toSet()).apply()
+    }
+
+    fun bankSettings(provider: String): Pair<String, String> {
+        val current = quizProvider == provider
+        return sp.getString("quizEndpoint:$provider", if (current) quizEndpoint else "").orEmpty() to
+            sp.getString("quizToken:$provider", if (current) quizToken else "").orEmpty()
+    }
+
+    fun selectBank(provider: String, endpoint: String, token: String) {
+        val old = quizProvider
+        sp.edit().putString("quizEndpoint:$old", quizEndpoint).putString("quizToken:$old", quizToken)
+            .putString("quizEndpoint:$provider", endpoint).putString("quizToken:$provider", token)
+            .putString("quizProvider", provider).putString("quizEndpoint", endpoint)
+            .putString("quizToken", token).apply()
+    }
 
     /** 作业详情页：切到新题时是否自动问 AI（默认关，只有手动点按钮才问） */
     var homeworkAutoAi: Boolean

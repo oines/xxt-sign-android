@@ -118,7 +118,7 @@ class AnswerProvider(
                     "lemon" -> getStyle("https://${host(endpoint, "api.lemtk.xyz")}/api/v1/cx", question, "柠檬")
                     else -> null
                 }
-            }.getOrNull()
+            }.getOrElse { if (it is CancellationException) throw it else null }
             if (fromBank != null) return@withContext fromBank
         }
 
@@ -163,7 +163,10 @@ class AnswerProvider(
             .header("User-Agent", Http.DESKTOP_UA)
             .apply { if (token.isNotBlank()) header("Authorization", "Bearer $token") }
             .build()
-        val text = client.newCall(req).execute().use { it.body?.string().orEmpty() }
+        val text = client.newCall(req).execute().use {
+            if (!it.isSuccessful) return null
+            it.body?.string().orEmpty()
+        }
         return parse(text, q, "tikuAdapter")
     }
 
@@ -180,56 +183,52 @@ class AnswerProvider(
             if (token.isNotBlank()) append("&token=").append(enc(token))
         }
         val req = Request.Builder().url(full).header("User-Agent", Http.DESKTOP_UA).build()
-        val text = client.newCall(req).execute().use { it.body?.string().orEmpty() }
+        val text = client.newCall(req).execute().use {
+            if (!it.isSuccessful) return null
+            it.body?.string().orEmpty()
+        }
         return parse(text, q, source)
     }
 
     /** 两个题库的返回都是 JSON，但字段名不一致，这里做宽松提取 */
     private fun parse(text: String, q: WorkQuestion, source: String): QuizAnswer? {
         val root = runCatching { JSONObject(text) }.getOrNull() ?: return null
-        val raw = findAnswerString(root) ?: return null
+        val raw = findAnswerString(root, q) ?: return null
         val normalized = AnswerNormalizer.normalize(raw, q) ?: return null
         return QuizAnswer(normalized, "题库·$source")
     }
 
-    /** 在 JSON 里找第一个看起来像答案的内容 */
-    private fun findAnswerString(node: Any?, depth: Int = 0): String? {
+    private fun findAnswerString(node: Any?, q: WorkQuestion, depth: Int = 0): String? {
         if (depth > 6) return null
-        when (node) {
-            is JSONObject -> {
-                for (key in listOf("answerKey", "answerText", "answer", "result")) {
-                    val s = scalar(node.opt(key))
-                    if (!s.isNullOrBlank()) return s
-                }
-                val nested = node.opt("answer")
-                if (nested is JSONObject) findAnswerString(nested, depth + 1)?.let { return it }
-                val arr = node.opt("options")
-                if (arr is JSONArray) {
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        if (o.optBoolean("isCorrect") || o.optBoolean("correct")) {
-                            scalar(o.opt("key"))?.let { return it }
-                        }
-                    }
-                }
-                val data = node.opt("data")
-                if (data != null && data !is String) findAnswerString(data, depth + 1)?.let { return it }
-                return null
+        if (node is JSONArray) {
+            for (i in 0 until node.length()) {
+                findAnswerString(node.opt(i), q, depth + 1)?.let { return it }
             }
-            is JSONArray -> {
-                for (i in 0 until node.length()) {
-                    findAnswerString(node.opt(i), depth + 1)?.let { return it }
-                }
-            }
-            is String -> return node.takeIf { it.isNotBlank() }
+            return null
         }
-        return null
-    }
-
-    private fun scalar(v: Any?): String? = when (v) {
-        is String -> v
-        is Number, is Boolean -> v.toString()
-        else -> null
+        if (node !is JSONObject) return null
+        if (node.optString("success").lowercase() in setOf("false", "0") || node.opt("result") == false ||
+            node.optString("status").lowercase() in setOf("error", "failed", "false") ||
+            node.optInt("code", 0) >= 400) return null
+        for (key in listOf("answerKey", "answerText", "answer")) {
+            when (val v = node.opt(key)) {
+                is String -> if (v.isNotBlank()) return v
+                is Boolean -> if (q.type == WorkQuestion.TYPE_JUDGE) return v.toString()
+                is Number -> if (q.isRichText) return v.toString()
+                is JSONObject, is JSONArray -> findAnswerString(v, q, depth + 1)?.let { return it }
+            }
+        }
+        node.optJSONArray("options")?.let { options ->
+            val keys = (0 until options.length()).mapNotNull { i ->
+                val o = options.optJSONObject(i) ?: return@mapNotNull null
+                if (o.optBoolean("isCorrect") || o.optBoolean("correct")) o.optString("key") else null
+            }
+            if (keys.isNotEmpty()) return keys.joinToString(",")
+        }
+        findAnswerString(node.opt("data"), q, depth + 1)?.let { return it }
+        // result 常用于表示请求状态，不能把布尔状态或错误文案作为答案。
+        val result = node.opt("result")
+        return if (result is String && !q.isRichText) result else findAnswerString(result, q, depth + 1)
     }
 }
 
@@ -247,45 +246,31 @@ object AnswerNormalizer {
     fun normalize(raw: String, q: WorkQuestion): String? {
         val s = raw.trim()
         if (s.isEmpty()) return null
+        val value = s.replaceFirst(Regex("""^(?:正确答案|答案|answer)\s*[:：]\s*""", RegexOption.IGNORE_CASE), "").trim()
         return when (q.type) {
-            WorkQuestion.TYPE_SINGLE -> single(s, q)
-            WorkQuestion.TYPE_MULTI -> multi(s, q)
-            WorkQuestion.TYPE_JUDGE -> judge(s)
-            WorkQuestion.TYPE_BLANK, WorkQuestion.TYPE_ESSAY -> s
+            WorkQuestion.TYPE_SINGLE, WorkQuestion.TYPE_MULTI -> choice(value, q)
+            WorkQuestion.TYPE_JUDGE -> judge(value)
+            WorkQuestion.TYPE_BLANK, WorkQuestion.TYPE_ESSAY ->
+                s.takeUnless { Regex("""(?i)^(?:bad request|api error|access denied|error|未找到答案|查询失败|暂无答案|无答案)(?:[:： ].*)?$""").matches(it) }
             else -> null
         }
     }
 
-    private fun single(raw: String, q: WorkQuestion): String? {
-        val keys = keysOf(q)
-        val letters: List<Char> = raw.uppercase().toCharArray().filter { it in 'A'..'Z' }
-        val hit = letters.firstOrNull { it.toString() in keys }
-        if (hit != null) return hit.toString()
-        // 题库有时直接回选项原文
-        return q.options.firstOrNull { it.text.isNotBlank() && raw.contains(it.text) }?.key
+    private fun choice(value: String, q: WorkQuestion): String? {
+        val keys = q.options.map { it.key.uppercase() }.toSet()
+        val single = q.type == WorkQuestion.TYPE_SINGLE
+        if (value.length == 1 && value.uppercase() in keys) return value.uppercase()
+        if (single) q.options.singleOrNull { value.isNotBlank() && it.text.trim() == value }?.let { return it.key }
+        val answer = value.uppercase()
+        if (!Regex("""[A-Z](?:[\s,，、;；]*[A-Z])*""").matches(answer)) return null
+        val letters = answer.filter { it in 'A'..'Z' }
+        if (single && letters.length != 1 || letters.any { it.toString() !in keys }) return null
+        return letters.toSortedSet().joinToString("")
     }
 
-    private fun multi(raw: String, q: WorkQuestion): String? {
-        val keys = keysOf(q)
-        val letters: List<Char> = raw.uppercase().toCharArray()
-            .filter { it in 'A'..'Z' }
-            .distinct()
-            .sorted()
-        val valid: List<Char> = letters.filter { it.toString() in keys }
-        if (valid.isEmpty()) return null
-        return valid.joinToString("") { it.toString() }
+    private fun judge(raw: String): String? = when (raw.lowercase()) {
+        "错误", "错", "false", "f", "不对", "×", "否", "不正确" -> "false"
+        "正确", "对", "true", "t", "√", "是" -> "true"
+        else -> null
     }
-
-    private fun judge(raw: String): String? {
-        val s = raw.lowercase()
-        return when {
-            s.contains("错") || s.contains("false") || s == "f" || s.contains("不对") ||
-                s.contains("×") || s.contains("否") -> "false"
-            s.contains("对") || s.contains("true") || s == "t" || s.contains("正确") ||
-                s.contains("√") || s.contains("是") -> "true"
-            else -> null
-        }
-    }
-
-    private fun keysOf(q: WorkQuestion): Set<String> = q.options.map { it.key.uppercase() }.toSet()
 }

@@ -62,7 +62,7 @@ class QuizCourseAdapter(
                     it.finished || item.checks.containsKey(it.id) || it.id in item.failedChapters
                 }
             val pendingChapters = chapters.filter {
-                !it.finished && ((item.checks[it.id]?.quizLeft ?: 0) > 0 || it.id in item.failedChapters)
+                !it.finished && (item.checks[it.id]?.quizLeft ?: 0) > 0
             }
             val selectedCount = pendingChapters.count { it.id in item.selectedChapters }
 
@@ -86,7 +86,8 @@ class QuizCourseAdapter(
             b.cbQuizCourse.setOnCheckedChangeListener(null)
             b.cbQuizCourse.isChecked =
                 pendingChapters.isNotEmpty() && selectedCount == pendingChapters.size
-            b.cbQuizCourse.isEnabled = !item.loading && !item.checking && !item.running
+            b.cbQuizCourse.isEnabled = !item.loading && !item.checking && !item.running &&
+                (!checkedAll || pendingChapters.isNotEmpty())
             b.cbQuizCourse.setOnCheckedChangeListener { _, checked ->
                 onToggleCourse(item.course, checked)
             }
@@ -125,7 +126,8 @@ class QuizCourseAdapter(
 
             // 只有内容变了才重建章节行，否则每次状态刷新都会打断展开动画
             val signature = buildString {
-                append(item.loading).append('|').append(item.running).append('|')
+                append(item.course.key).append('|').append(item.loading).append('|')
+                append(item.checking).append('|').append(item.running).append('|')
                 append(item.activeChapterId).append('|')
                 chapters.forEach { append(it.id).append(':').append(it.finished).append(':').append(it.jobCount).append(',') }
                 append('|')
@@ -156,7 +158,8 @@ class QuizCourseAdapter(
                         ch.id in item.selectedChapters,
                         item.running && item.activeChapterId == ch.id,
                         item.chapterResults[ch.id],
-                        item.course
+                        item.course,
+                        item.running || item.checking
                     )
                 }
             }
@@ -181,7 +184,8 @@ class QuizCourseAdapter(
             checked: Boolean,
             active: Boolean,
             result: String?,
-            course: StudyCourse
+            course: StudyCourse,
+            locked: Boolean
         ) {
             val ctx = b.root.context
             val (label, color) = when {
@@ -210,8 +214,8 @@ class QuizCourseAdapter(
                 text = "$index. ${chapter.title}$suffix"
                 textSize = 12f
                 isChecked = checked
-                isEnabled = !chapter.finished && !active &&
-                    (check == null || check.quizLeft > 0 || failed)
+                isEnabled = !locked && !chapter.finished && !active &&
+                    (checked || (!failed && check != null && check.quizLeft > 0))
                 setPadding(dp(4), dp(2), 0, dp(2))
                 setTextColor(ctx.getColor(color))
                 setOnCheckedChangeListener { _, isChecked ->

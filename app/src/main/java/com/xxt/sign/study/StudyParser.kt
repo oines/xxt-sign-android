@@ -112,13 +112,18 @@ object StudyParser {
      * 与视频不同：测验卡片的 `type` 是 `workid`，取题还需要 `mArg.defaults.ktoken`
      * 与 `mArg.cpi`，这两个都在同一份 mArg JSON 里。
      */
-    fun parseWorkCards(html: String): WorkCards {
-        if (html.contains("章节未开放")) return WorkCards(emptyList(), "", "")
-        val compact = html.replace(" ", "")
-        val raw = Regex("mArg=\\{(.*?)\\};", RegexOption.DOT_MATCHES_ALL)
-            .find(compact)?.groupValues?.getOrNull(1) ?: return WorkCards(emptyList(), "", "")
-        val json = runCatching { JSONObject("{$raw}") }.getOrNull() ?: return WorkCards(emptyList(), "", "")
+    internal fun cardPayload(html: String): JSONObject? {
+        val raw = Regex("""\bmArg\s*=\s*(\{.*?})\s*;""", RegexOption.DOT_MATCHES_ALL)
+            .find(html)?.groupValues?.get(1) ?: return null
+        return runCatching { JSONObject(raw) }.getOrNull()
+    }
 
+    fun parseWorkCards(html: String): WorkCards {
+        val json = cardPayload(html) ?: return WorkCards(emptyList(), "", "")
+        return parseWorkCards(json)
+    }
+
+    internal fun parseWorkCards(json: JSONObject): WorkCards {
         val ktoken = json.optJSONObject("defaults")?.optString("ktoken").orEmpty()
             .takeUnless { it == "null" }.orEmpty()
         val cpi = json.optString("cpi").takeUnless { it == "null" }.orEmpty()
@@ -341,10 +346,10 @@ object StudyParser {
     /** 检查任务点：返回这一页里的所有附件任务及其完成状态（带原始类型字段） */
     fun parseCardTasks(html: String): List<CardTask> {
         if (html.contains("章节未开放")) return emptyList()
-        val compact = html.replace(" ", "")
-        val raw = Regex("mArg=\\{(.*?)\\};", RegexOption.DOT_MATCHES_ALL)
-            .find(compact)?.groupValues?.getOrNull(1) ?: return emptyList()
-        val json = runCatching { JSONObject("{$raw}") }.getOrNull() ?: return emptyList()
+        return parseCardTasks(cardPayload(html) ?: return emptyList())
+    }
+
+    internal fun parseCardTasks(json: JSONObject): List<CardTask> {
         val attachments = json.optJSONArray("attachments") ?: return emptyList()
 
         val out = mutableListOf<CardTask>()

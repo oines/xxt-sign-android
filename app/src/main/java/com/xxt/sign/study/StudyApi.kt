@@ -7,6 +7,8 @@ import com.xxt.sign.net.enc
 import com.xxt.sign.work.WorkJob
 import com.xxt.sign.net.get
 import com.xxt.sign.net.postForm
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -25,10 +27,12 @@ class RequestLimiter(
 
     suspend fun acquire(extraRandomMs: Long = randomMaxMs) {
         mutex.withLock {
+            currentCoroutineContext().ensureActive()
             val now = System.currentTimeMillis()
             val wait = (last + minIntervalMs - now).coerceAtLeast(0L)
             if (wait > 0) delay(wait)
             if (extraRandomMs > 0) delay(Random.nextLong(extraRandomMs))
+            currentCoroutineContext().ensureActive()
             last = System.currentTimeMillis()
         }
     }
@@ -216,57 +220,63 @@ class StudyApi(private val session: CxSession) {
         )
     }
 
-    /**
-     * 拉一个章节里的测验任务点。
-     * 与视频共用 knowledge/cards 页，只是挑 type == "workid" 的卡片，
-     * 并额外带上 mArg.defaults.ktoken（取题接口要它）。
-     */
-    suspend fun getWorkJobs(course: StudyCourse, chapter: StudyChapter): List<WorkJob> {
-        val out = LinkedHashMap<String, WorkJob>()
+    /** 检查和执行共用分页规则：按全部任务点去重，不能因为前两页只有视频就停。 */
+    private suspend fun scanChapter(
+        course: StudyCourse, chapter: StudyChapter, readWork: Boolean
+    ): Pair<ChapterCheck, List<WorkJob>> {
+        val tasks = linkedMapOf<String, CardTask>()
+        val out = linkedMapOf<String, WorkJob>()
         var ktoken = ""
         var cpi = course.cpi.ifBlank { "0" }
-        // 一个章节可能有多张卡片：只拉 num=0 会漏一大半。
-        // 退出条件只看「有没有新任务点」（见 [PageSweep]），不能用「这一页是不是空的」。
         val sweep = PageSweep()
-        var last = 0
         for (num in 0 until PageSweep.DEFAULT_MAX_PAGES) {
-            limiter.acquire()
+            (if (readWork) limiter else checkLimiter).acquire()
             val r = c.get(cardsUrl(course, chapter, num))
+            currentCoroutineContext().ensureActive()
             checkLogin(r.body)
-            if (r.body.contains("章节未开放")) return emptyList()
-            val parsed = StudyParser.parseWorkCards(r.body)
-            if (parsed.ktoken.isNotBlank()) ktoken = parsed.ktoken
-            if (parsed.cpi.isNotBlank()) cpi = parsed.cpi
-            parsed.jobs.forEach { w ->
-                out[w.jobId] = WorkJob(
-                    courseId = course.courseId,
-                    clazzId = course.clazzId,
-                    cpi = cpi,
-                    chapterId = chapter.id,
-                    chapterTitle = chapter.title,
-                    jobId = w.jobId,
-                    workId = w.workId,
-                    enc = w.enc,
-                    ktoken = ktoken,
-                    name = w.name,
-                    courseTitle = course.title,
-                    module = w.module,
-                    worktype = w.worktype
-                )
+            check(r.ok && r.body.isNotBlank()) { "章节第 ${num + 1} 页读取失败（HTTP ${r.code}）" }
+            if (r.body.contains("章节未开放")) {
+                return ChapterCheck(0, 0, 0, 0, notOpen = true) to emptyList()
             }
-            val newItems = out.size - last
-            last = out.size
-            if (!sweep.afterNew(newItems)) break
+            val payload = StudyParser.cardPayload(r.body)
+            check(payload?.optJSONArray("attachments") != null) { "未识别章节第 ${num + 1} 页" }
+            val before = tasks.size
+            val cards = StudyParser.parseCardTasks(checkNotNull(payload))
+            cards.forEach { tasks[it.key] = it }
+            if (readWork) {
+                val parsed = StudyParser.parseWorkCards(payload)
+                if (parsed.ktoken.isNotBlank()) ktoken = parsed.ktoken
+                if (parsed.cpi.isNotBlank()) cpi = parsed.cpi
+                parsed.jobs.filter { tasks[it.jobId]?.isQuiz == true }.forEach { w ->
+                    out[w.jobId] = WorkJob(
+                        courseId = course.courseId,
+                        clazzId = course.clazzId,
+                        cpi = cpi,
+                        chapterId = chapter.id,
+                        chapterTitle = chapter.title,
+                        jobId = w.jobId,
+                        workId = w.workId,
+                        enc = w.enc,
+                        ktoken = ktoken,
+                        name = w.name,
+                        courseTitle = course.title,
+                        module = w.module,
+                        worktype = w.worktype
+                    )
+                }
+            }
+            if (!sweep.afterNew(tasks.size - before)) break
         }
-        // 只有真的找到测验或撞到上限才写日志，否则 91 章会刷屏
-        if (out.isNotEmpty() || sweep.hitLimit) {
-            LogStore.add(
-                "[刷课] 测验扫描 ${chapter.title}：翻了 ${sweep.pages} 页，找到 ${out.size} 份" +
-                    (if (sweep.hitLimit) "（撞上限，可能还有）" else ""),
-                out.isNotEmpty()
-            )
-        }
-        return out.values.map { if (it.ktoken.isBlank()) it.copy(ktoken = ktoken) else it }
+        check(!sweep.hitLimit) { "章节分页未读全，请刷新" }
+        val summary = summarizeChapter(tasks.values)
+        if (readWork) check(summary.quizTasks == out.size) { "部分测验缺少作答入口" }
+        return summary to out.values.map { if (it.ktoken.isBlank()) it.copy(ktoken = ktoken) else it }
+    }
+
+    suspend fun getWorkJobs(course: StudyCourse, chapter: StudyChapter): List<WorkJob> {
+        val (summary, jobs) = scanChapter(course, chapter, readWork = true)
+        check(!summary.notOpen) { "章节未开放" }
+        return jobs
     }
 
     private fun cardsUrl(course: StudyCourse, chapter: StudyChapter, num: Int): String =
@@ -328,43 +338,8 @@ class StudyApi(private val session: CxSession) {
     }
 
     /** 检查一个章节里所有任务点（含视频、章节测验）的完成情况，按类型分开数 */
-    suspend fun checkChapter(course: StudyCourse, chapter: StudyChapter): ChapterCheck {
-        val map = LinkedHashMap<String, CardTask>()
-        var notOpen = false
-        var sawJobPayload = false
-        val sweep = PageSweep()
-        var last = 0
-        // 不用 jobCount 截断：章节测验/文档可能和视频不在同一张卡片上。
-        // 退出条件看「有没有新任务点」，见 [PageSweep]。
-        for (num in 0 until PageSweep.DEFAULT_MAX_PAGES) {
-            checkLimiter.acquire()
-            val r = c.get(
-                "https://mooc1.chaoxing.com/mooc-ans/knowledge/cards" +
-                    "?clazzid=${course.clazzId}&courseid=${course.courseId}" +
-                    "&knowledgeid=${chapter.id}&ut=s&cpi=${course.cpi.ifBlank { "0" }}" +
-                    "&v=2025-0424-1038-3&mooc2=1&num=$num"
-            )
-            checkLogin(r.body)
-            if (r.body.contains("章节未开放")) {
-                notOpen = true
-                break
-            }
-            // 有 jobid 说明页面里确实有任务点数据；解析为空才可能是解析失败。
-            // 空章节页面没有任何 jobid，不能因为 knowledgeJobCount 缺省为 1 就报「扫描失败」。
-            val compact = r.body.replace(" ", "")
-            if (compact.contains("\"jobid\"") || compact.contains("\"jobId\"")) sawJobPayload = true
-            StudyParser.parseCardTasks(r.body).forEach { map[it.key] = it }
-            val newItems = map.size - last
-            last = map.size
-            if (!sweep.afterNew(newItems)) break
-        }
-        if (notOpen) return ChapterCheck(0, 0, 0, 0, notOpen = true)
-        if (map.isEmpty() && sawJobPayload && chapter.jobCount > 0) {
-            // 页面有任务点数据但没解析出任务：进度未知，标 scanFailed，不要伪造一个任务点
-            return ChapterCheck(1, 0, 1, 0, scanFailed = true)
-        }
-        return summarizeChapter(map.values)
-    }
+    suspend fun checkChapter(course: StudyCourse, chapter: StudyChapter): ChapterCheck =
+        scanChapter(course, chapter, readWork = false).first
 
     suspend fun videoStatus(objectId: String): VideoStatus? {        limiter.acquire()
         val url = "https://mooc1.chaoxing.com/ananas/status/$objectId" +

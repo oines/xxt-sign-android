@@ -27,7 +27,7 @@ data class WorkJob(
     /** property.worktype：workA = 随堂测验（章节测验）；其它值不猜，交给人处理 */
     val worktype: String = ""
 ) {
-    val key: String get() = "$courseId:$jobId"
+    val key: String get() = "$courseId:$clazzId:$chapterId:$jobId:$workId"
 
     /** 只有 workA 才是能自动做的章节测验 */
     val isQuiz: Boolean get() = worktype.equals("workA", ignoreCase = true)
@@ -146,7 +146,8 @@ data class QuizQuestionLive(
     val index: Int = 0,
     val total: Int = 0,
     /** 本题拟人停留秒数，UI 用它显示倒计时 */
-    val waitSeconds: Int = 0
+    val waitSeconds: Int = 0,
+    val paper: String = ""
 )
 
 /** 单题处理结果，用于日志与回查 */
@@ -160,7 +161,12 @@ data class QuestionOutcome(
     val decodeOk: Boolean = true
 )
 
-/** 一份卷子的最终结果 */
+enum class QuizOutcome(val label: String) {
+    SUBMITTED("已提交"), SAVED("已暂存"), ALREADY("已交过"), HUMAN("需人工"),
+    FAILED("失败"), UNKNOWN("待确认");
+
+    val completed get() = this == SUBMITTED || this == ALREADY
+}
 data class QuizResult(
     val title: String,
     val submitted: Boolean,
@@ -181,7 +187,13 @@ data class QuizResult(
     val fontReference: String = "",
     val fontMean: Float = 0f,
     val fontMin: Float = 0f,
-    val fontWeak: Int = 0
+    val fontWeak: Int = 0,
+    val outcome: QuizOutcome = when {
+        needsHuman -> QuizOutcome.HUMAN
+        !submitted -> QuizOutcome.FAILED
+        formal -> QuizOutcome.SUBMITTED
+        else -> QuizOutcome.SAVED
+    }
 ) {
     val ok: Boolean get() = submitted && answered > 0
 

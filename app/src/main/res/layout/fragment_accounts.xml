@@ -25,7 +25,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginEnd="8dp"
-            android:text="刷新会话" />
+            android:text="刷新全部" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btnAdd"
@@ -40,7 +40,7 @@
         android:paddingTop="6dp"
         android:textSize="12sp"
         android:textColor="@color/muted"
-        android:text="账号密码只保存在本机，登录后会自动记住，不用每次输。勾选「刷课」决定刷课用哪个账号。" />
+        android:text="刷新资料可核对登录状态并补取姓名。勾选「刷课」选择刷课、测验和作业共用的账号。" />
 
     <androidx.recyclerview.widget.RecyclerView
         android:id="@+id/recycler"

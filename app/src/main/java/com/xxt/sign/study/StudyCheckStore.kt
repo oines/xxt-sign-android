@@ -91,27 +91,18 @@ object StudyCheckStore {
         bump()
     }
 
-    /**
-     * 章节测验交卷成功时本地增量更新。
-     * 只有已经检查过该章节（缓存存在）时才更新；否则等下次检查。
-     */
+    /** 按整章已确认的试卷总数写回，重复读取已交记录不会重复计数。 */
     @Synchronized
-    fun markQuizDone(accountId: String, courseKey: String, chapterId: String) {
-        if (accountId.isBlank()) return
+    fun setQuizProgress(accountId: String, courseKey: String, chapterId: String, total: Int, done: Int) {
         val root = readRoot(accountId)
         val course = root.optJSONObject(courseKey) ?: return
-        val obj = course.optJSONObject(chapterId) ?: return
-        val check = decode(obj)
-        if (check.quizDone >= check.quizTasks) return
-
-        val newQuizDone = check.quizDone + 1
-        val newAllDone = if (check.allDone < check.allTasks) check.allDone + 1 else check.allDone
-        val updated = check.copy(
-            allDone = newAllDone,
-            quizDone = newQuizDone
-        )
-        course.put(chapterId, encode(updated))
-        root.put(courseKey, course)
+        val check = course.optJSONObject(chapterId)?.let(::decode) ?: return
+        val adjusted = (check.allTasks - check.quizTasks + total).coerceAtLeast(total)
+        course.put(chapterId, encode(check.copy(
+            allTasks = adjusted,
+            allDone = (check.allDone - check.quizDone + done).coerceIn(0, adjusted),
+            quizTasks = total, quizDone = done
+        )))
         writeRoot(accountId, root)
         bump()
     }

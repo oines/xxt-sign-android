@@ -6,15 +6,6 @@ import com.xxt.sign.core.AccountStore
 import com.xxt.sign.core.LogStore
 import com.xxt.sign.core.Settings
 import com.xxt.sign.sign.SignEngine
-import com.xxt.sign.work.AnswerProvider
-import com.xxt.sign.work.FontBytes
-import com.xxt.sign.work.FontDecoder
-import com.xxt.sign.work.LlmClient
-import com.xxt.sign.work.AndroidGlyphSource
-import com.xxt.sign.work.AndroidReferenceFonts
-import com.xxt.sign.work.QuizAutoRunner
-import com.xxt.sign.work.QuizEngine
-import com.xxt.sign.work.WorkApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -33,12 +24,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 为什么是队列：多门课同时跑等于同时打十几个请求，风控第一个抓的就是这个。
  * 所以**串行，并发 1**，后点的排队等前面的跑完。
  *
- * 顺序：体检（还差什么）→ 文档任务点（一次 GET 就完成）→ 视频 → 章节测验 → 再体检。
+ * 顺序：体检 → 文档 → 视频 → 再体检。
  *
  * 流水线两条铁律（真机踩出来的）：
  *  - **每个阶段都要能被超时打断**：单项 15s、整段有预算，超时就跳过并写原因，
  *    绝不能让用户看到「转圈四分钟、一条日志都没有」。
- *  - **阶段之间不互相等**：文档没活就直接过，视频跑完就进测验，测验完就重新体检。
+ *  - 阶段间不相互等待，测验由做题页独立启动。
  */
 object CourseRunQueue {
 
@@ -473,66 +464,6 @@ object CourseRunQueue {
         val updated = audit.withChapterVideoProgress(chapterTitle, done, total) ?: return
         CourseAuditStore.save(accountId, audits.filterNot { it.courseId == course.courseId } + updated)
         update(course.key) { it.copy(donePoints = updated.doneTaskPoints, totalPoints = updated.taskPoints) }
-    }
-
-    private suspend fun runQuiz(
-        account: com.xxt.sign.core.Account,
-        course: StudyCourse,
-        studyApi: StudyApi
-    ) {
-        val session = studyApi.cx
-        val engine = QuizEngine(
-            api = WorkApi(session),
-            answers = AnswerProvider(
-                provider = Settings.quizProvider,
-                endpoint = Settings.quizEndpoint,
-                token = Settings.quizToken,
-                llm = buildLlm()
-            ),
-            config = com.xxt.sign.work.QuizConfig(
-                storeOnly = Settings.quizStoreOnly,
-                perQuestionMinSec = Settings.quizPerQuestionMin,
-                perQuestionMaxSec = Settings.quizPerQuestionMax,
-                submitWaitMinSec = Settings.quizSubmitWaitMin,
-                submitWaitMaxSec = Settings.quizSubmitWaitMax,
-                gapSeconds = Settings.quizGapSeconds,
-                fontThreshold = Settings.quizFontThreshold,
-                hitThreshold = Settings.quizHitThreshold,
-                llmFallback = Settings.quizLlmFallback
-            ),
-            decoderFactory = { b64 ->
-                FontBytes.decode(b64)?.let { bytes ->
-                    FontDecoder(
-                        source = AndroidGlyphSource(com.xxt.sign.App.ctx, bytes),
-                        references = AndroidReferenceFonts.list(com.xxt.sign.App.ctx),
-                        size = 16,
-                        fixedThreshold = Settings.quizFontThreshold
-                    )
-                }
-            },
-            log = { msg, ok -> LogStore.add(msg, ok) }
-        )
-        val runner = QuizAutoRunner(account.id, studyApi, WorkApi(session), engine)
-        val pass = runner.patrol(listOf(course), maxCourses = 1, maxQuizzes = 80, maxChaptersPerCourse = CourseAuditor.MAX_CHAPTERS)
-        if (pass.results.isNotEmpty()) {
-            val submitted = pass.results.count { it.submitted }
-            val human = pass.pendingHuman
-            LogStore.add(
-                "[课程] ${course.title}：本轮提交 $submitted 份测验" + if (human > 0) "，$human 份需人工" else "",
-                submitted > 0 && human == 0
-            )
-        }
-    }
-
-    private fun buildLlm(): LlmClient? {
-        if (!Settings.quizLlmEnabled) return null
-        val key = Settings.quizLlmKey.trim()
-        if (key.isEmpty()) return null
-        return LlmClient(
-            apiKey = key,
-            baseUrl = Settings.quizLlmBaseUrl,
-            model = Settings.quizLlmModel
-        )
     }
 
     /**

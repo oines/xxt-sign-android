@@ -40,7 +40,7 @@
             style="@style/Widget.Material3.Button.TextButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="没签成功" />
+            android:text="取消登录" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btnDone"

@@ -1,7 +1,9 @@
 package com.xxt.sign.net
 
 import com.xxt.sign.core.Account
-import com.xxt.sign.core.LogStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import com.xxt.sign.sign.SessionGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -51,7 +53,7 @@ class CxSession(val account: Account, queryListener: okhttp3.EventListener? = nu
     var schoolId: String = account.schoolId
         private set
 
-    fun persist() {
+    private fun persist() {
         account.cookies = jar.dump()
         account.uid = uid
         account.name = realName
@@ -62,17 +64,22 @@ class CxSession(val account: Account, queryListener: okhttp3.EventListener? = nu
 
     enum class Probe { VALID, EXPIRED, UNAVAILABLE }
 
-    // 网络异常和未知页面不能触发重新登录或改写账号状态。
+    /** 一次读取同时校验登录状态并提取个人资料。 */
     private suspend fun probe(accountPage: Boolean): Probe = withContext(Dispatchers.IO) {
         try {
             val response = client.get(if (accountPage) URL_ACCOUNT_MANAGE else PROBE_URL)
+            currentCoroutineContext().ensureActive()
             val body = response.body
             when {
                 response.code == 401 -> Probe.EXPIRED
                 response.code !in 200..299 || body.isBlank() -> Probe.UNAVAILABLE
                 looksLoggedOut(body) -> Probe.EXPIRED
-                accountPage && body.contains("messageName") -> Probe.VALID
-                !accountPage && (body.contains("course") || body.contains("课程") || body.contains("folder")) -> Probe.VALID
+                accountPage -> {
+                    val name = LoginProfile.fromHtml(body)
+                    if (name != null) realName = name
+                    if (body.contains("messageName")) Probe.VALID else Probe.UNAVAILABLE
+                }
+                body.contains("course") || body.contains("课程") || body.contains("folder") -> Probe.VALID
                 else -> Probe.UNAVAILABLE
             }
         } catch (_: java.io.IOException) {
@@ -82,13 +89,41 @@ class CxSession(val account: Account, queryListener: okhttp3.EventListener? = nu
 
     suspend fun checkSession(): Boolean = sessionState() == Probe.VALID
 
-    suspend fun sessionState(): Probe {
+    suspend fun sessionState(refreshProfile: Boolean = false): Probe {
         if (!hasCookies() && jar.all().isEmpty()) return Probe.EXPIRED
         val primary = probe(true)
-        if (primary == Probe.VALID) return primary
-        val secondary = probe(false)
-        return if (secondary == Probe.UNAVAILABLE) primary else secondary
+        val result = if (primary == Probe.VALID) primary else {
+            currentCoroutineContext().ensureActive()
+            val secondary = probe(false)
+            if (secondary == Probe.UNAVAILABLE) primary else secondary
+        }
+        if (result != Probe.VALID) return result
+        val currentUid = jar.value("_uid")
+        if (currentUid.isNotBlank() && uid.isNotBlank() && currentUid != uid) return Probe.EXPIRED
+        if (uid.isBlank()) uid = currentUid
+        if (schoolId.isBlank()) schoolId = jar.value("fid")
+        if (refreshProfile && realName.isBlank()) readHomeName()
+        currentCoroutineContext().ensureActive()
+        if (uid.isBlank() || uid == "0") return Probe.UNAVAILABLE
+        account.status = Account.Status.VALID
+        account.lastError = ""
+        account.uid = uid
+        account.name = realName
+        account.schoolId = schoolId
+        return Probe.VALID
     }
+
+    private suspend fun readHomeName() = withContext(Dispatchers.IO) {
+        try {
+            val page = client.get(URL_SELF_HOME)
+            if (page.ok && !looksLoggedOut(page.body) && realName.isBlank()) {
+                LoginProfile.fromHtml(page.body)?.let { realName = it }
+            }
+        } catch (_: java.io.IOException) {
+            // 个人资料缺失不代表登录失败。
+        }
+    }
+
 
     /**
      * 拉取环信 IM 登录凭据（`userLogin4Uname.do` → `msg.accountInfo.imAccount`）。
@@ -118,58 +153,25 @@ class CxSession(val account: Account, queryListener: okhttp3.EventListener? = nu
 
     /** 密码登录。返回空串表示成功，否则为错误信息。 */
     suspend fun login(): String = withContext(Dispatchers.IO) {
-        // 短信验证码 / 网页登录的账号根本没密码：一律不拿密码去试，报清楚要人怎么重新登
-        if (account.authType != Account.AUTH_PWD) {
-            val m = SessionGate.reloginMessage(account.authType)
-            account.lastError = m
-            persist()
-            return@withContext m
-        }
-        if (account.password.isBlank()) {
-            val m = SessionGate.reloginMessage(account.authType)
-            account.lastError = m
-            persist()
-            return@withContext m
-        }
+        if (account.authType != Account.AUTH_PWD) return@withContext SessionGate.reloginMessage(account.authType)
+        if (account.password.isBlank()) return@withContext "请重新输入密码"
         try {
-            runCatching { client.get(URL_MLOGIN) }
-
-            var err = tryApiLogin()
-            if (err.isNotEmpty()) err = tryFanYaLogin(err)
-            if (err.isNotEmpty()) {
-                account.lastError = err
-                persist()
-                return@withContext err
-            }
+            client.get(URL_MLOGIN)
+            currentCoroutineContext().ensureActive()
+            val err = tryFanYaLogin()
+            if (err.isNotEmpty()) return@withContext err
             finalizeLogin()
-        } catch (e: Exception) {
-            val m = e.message ?: e.javaClass.simpleName
-            account.lastError = m
-            persist()
-            m
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: java.io.IOException) {
+            "网络异常，暂时无法确认登录状态"
+        } catch (_: Exception) {
+            "登录响应异常，请重试"
         }
     }
 
-    private fun tryApiLogin(): String {
-        val url = "https://passport2.chaoxing.com/api/login" +
-            "?name=${enc(account.phone)}&pwd=${enc(account.password)}&schoolid=&verify="
-        val r = client.get(url, mapOf("X-Requested-With" to "XMLHttpRequest"))
-        val j = runCatching { JSONObject(r.body) }.getOrNull()
-            ?: return "账号密码登录失败：返回异常（${r.code}）"
-        if (j.optBoolean("result")) {
-            uid = j.optString("uid").ifBlank { uid }
-            realName = j.optString("realname").ifBlank { realName }
-            schoolId = j.optString("schoolid").ifBlank { schoolId }
-            return ""
-        }
-        return j.optString("errorMsg").ifBlank { "账号密码登录失败" }
-    }
-
-    /**
-     * 官方网页版登录。t=true 时 uname 与 password 都要做 AES/CBC 加密，
-     * refer 在页面里已编码过一次，再经表单编码一次。
-     */
-    private fun tryFanYaLogin(prevErr: String, validate: String = ""): String {
+    /** 使用现有表单登录流程；密码不再放入请求 URL。 */
+    private fun tryFanYaLogin(validate: String = ""): String {
         val r = client.postForm(
             "https://passport2.chaoxing.com/fanyalogin",
             mapOf(
@@ -190,16 +192,19 @@ class CxSession(val account: Account, queryListener: okhttp3.EventListener? = nu
             )
         )
         val j = runCatching { JSONObject(r.body) }.getOrNull()
-        if (j != null && j.optBoolean("status")) return ""
+        if (r.code in 200..299 && j != null && j.optBoolean("status")) {
+            LoginProfile.fromJson(j)?.let { realName = it }
+            return ""
+        }
         val msg = j?.optString("msg").orEmpty().ifBlank { j?.optString("message").orEmpty() }
-        return msg.ifBlank { prevErr }
+        return msg.ifBlank { "密码登录失败，请检查账号和密码" }
     }
 
     // -------------------------------------------------------- 短信验证码登录
 
     /**
      * 发送短信验证码。返回空串表示已发出。
-     * 先查当日上限，再查手机号是否存在，最后才真正发送（与官方页面顺序一致）。
+     * 不记录短信接口响应或手机号。
      */
     suspend fun sendSmsCode(validate: String = ""): String = withContext(Dispatchers.IO) {
         try {
@@ -219,36 +224,25 @@ class CxSession(val account: Account, queryListener: okhttp3.EventListener? = nu
                     hdrs
                 ).body.trim()
             }.getOrDefault("")
-            LogStore.add("[诊断] booleanCode -> '$limited'", true)
             if (limited.contains("alert")) return@withContext "发送失败：超出今日短信发送上限"
-
-            // isPhoneExist 只是预检，且按默认学校查，绑在特定学校下的账号会被误判成“未注册”，
-            // 所以只记日志不拦截，真正的判据是下面 phonecode 的返回。
-            val exist = runCatching {
-                client.postForm(
-                    "https://passport2.chaoxing.com/isPhoneExist?phone=${enc(phone)}",
-                    emptyMap(),
-                    hdrs
-                ).body.trim()
-            }.getOrDefault("")
-            LogStore.add("[诊断] isPhoneExist -> '${exist.take(80)}'", true)
-
+            currentCoroutineContext().ensureActive()
             val url = "https://passport2.chaoxing.com/num/phonecode" +
                 "?phone=${enc(phone)}&code=&type=1&needcode=true&countrycode=86" +
                 "&validate=${enc(validate)}&fid=-1"
             val r = client.get(url, hdrs)
             val body = r.body
-            LogStore.add("[诊断] phonecode(${r.code}) -> '${body.take(200)}'", true)
 
             val j = runCatching { JSONObject(body) }.getOrNull()
                 ?: return@withContext "发送失败：HTTP ${r.code}"
-            if (j.optBoolean("result")) "" else {
+            if (r.code in 200..299 && j.optBoolean("result")) "" else {
                 val msg = j.optString("msg").ifBlank { "验证码发送失败" }
-                // 服务端要人机验证时文案里带“验证串/验证码”，把它原样透给 UI，由 UI 弹验证码
-                if (msg.contains("验证")) "需要人机验证：$msg" else msg
+                // 普通短信错误不打开图形验证。
+                if (requiresCaptcha(msg)) "需要人机验证：$msg" else msg
             }
-        } catch (e: Exception) {
-            e.message ?: e.javaClass.simpleName
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            "短信发送请求失败，请检查网络后重试"
         }
     }
 
@@ -258,7 +252,8 @@ class CxSession(val account: Account, queryListener: okhttp3.EventListener? = nu
      */
     suspend fun loginBySmsCode(code: String, validate: String = ""): String = withContext(Dispatchers.IO) {
         try {
-            runCatching { client.get(URL_MLOGIN) }
+            client.get(URL_MLOGIN)
+            currentCoroutineContext().ensureActive()
             val verCode = enc(CxCrypto.aesEncryptBase64(code))
             val r = client.postForm(
                 "https://passport2.chaoxing.com/fanyaloginbycode",
@@ -279,7 +274,7 @@ class CxSession(val account: Account, queryListener: okhttp3.EventListener? = nu
             val j = runCatching { JSONObject(r.body) }.getOrNull()
                 ?: return@withContext "登录失败：返回异常（${r.code}）"
 
-            if (!j.optBoolean("status")) {
+            if (r.code !in 200..299 || !j.optBoolean("status")) {
                 val msg = j.optString("msg").orEmpty()
                 val tip = when {
                     j.optInt("type", 0) == 1 -> "该手机号尚未注册学习通"
@@ -288,66 +283,36 @@ class CxSession(val account: Account, queryListener: okhttp3.EventListener? = nu
                 }
                 return@withContext tip
             }
+            LoginProfile.fromJson(j)?.let { realName = it }
             finalizeLogin()
-        } catch (e: Exception) {
-            val m = e.message ?: e.javaClass.simpleName
-            account.lastError = m
-            persist()
-            m
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: java.io.IOException) {
+            "网络异常，暂时无法确认登录状态"
+        } catch (_: Exception) {
+            "验证码登录响应异常，请重试"
         }
     }
 
     // -------------------------------------------------------------- 收尾
 
-    /**
-     * 人工在 WebView 里登录/签到完成后，用收回来的 Cookie 重建会话档。
-     * 返回会话是否真的可用。
-     */
-    suspend fun adoptCookies(): Boolean = withContext(Dispatchers.IO) {
-        uid = uid.ifBlank { jar.value("_uid") }
-        schoolId = schoolId.ifBlank { jar.value("fid") }
-        runCatching {
-            val am = client.get(URL_ACCOUNT_MANAGE)
-            val name = NAME_PATTERNS.firstNotNullOfOrNull { re ->
-                re.find(am.body)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }
-            }
-            if (name != null) realName = name
-        }
-        if (uid.isBlank()) uid = jar.value("_uid")
-        if (schoolId.isBlank()) schoolId = jar.value("fid")
-        val ok = checkSession()
-        account.lastLoginAt = System.currentTimeMillis()
-        account.lastError = if (ok) "" else "人工验证后会话仍不可用"
-        persist()
-        ok
-    }
+    /** 只有本人确认完成网页认证后调用。 */
+    suspend fun adoptCookies(): Boolean = finalizeLogin(openHome = false).isEmpty()
 
-    /** 登录成功后把完整 Cookie 建立起来，并校验会话 */
-    private fun finalizeLogin(): String {
-        runCatching { client.get(URL_SELF_HOME) }
-        runCatching {
-            val am = client.get(URL_ACCOUNT_MANAGE)
-            val name = NAME_PATTERNS.firstNotNullOfOrNull { re ->
-                re.find(am.body)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }
-            }
-            if (name != null) realName = name
+    private suspend fun finalizeLogin(openHome: Boolean = true): String {
+        currentCoroutineContext().ensureActive()
+        val expectedUid = account.uid
+        if (openHome) readHomeName()
+        when (sessionState(refreshProfile = !openHome)) {
+            Probe.EXPIRED -> return "登录未生效，请重新登录"
+            Probe.UNAVAILABLE -> return "暂时无法确认登录状态，请检查网络后重试"
+            Probe.VALID -> Unit
         }
-        if (uid.isBlank()) uid = jar.value("_uid")
-        if (schoolId.isBlank()) schoolId = jar.value("fid")
-
-        if (!runBlockingCheck()) {
-            val m = "会话建立失败：可能需要先通过图形验证码（滑块/点选）"
-            account.lastError = m
-            persist()
-            return m
-        }
+        if (expectedUid.isNotBlank() && expectedUid != uid) return "登录身份已变化，请重新登录"
         account.lastLoginAt = System.currentTimeMillis()
-        account.lastError = ""
         persist()
         return ""
     }
-
-    private fun runBlockingCheck(): Boolean = kotlinx.coroutines.runBlocking { checkSession() }
 
     companion object {
         private const val URL_MLOGIN =
@@ -362,10 +327,9 @@ class CxSession(val account: Account, queryListener: okhttp3.EventListener? = nu
         private const val PROBE_URL = "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/interaction"
         private const val REFER_ENCODED = "http%3A%2F%2Fi.chaoxing.com"
 
-        private val NAME_PATTERNS = listOf(
-            Regex("messageName[\"'\\s]*[:=][\"'\\s]*([^\"'<]+)"),
-            Regex("id=\"messageName\"[^>]*>([^<]+)<")
-        )
+        fun requiresCaptcha(message: String): Boolean =
+            Regex("人机验证|图形验证|图像验证|滑块|点选验证|验证串|captcha", RegexOption.IGNORE_CASE)
+                .containsMatchIn(message)
 
         /** 官方滑块/点选验证码的 captchaId（登录场景） */
         const val CAPTCHA_ID = "GcXX5vewqE7DezKGlyvleKCnkTglvGpL"

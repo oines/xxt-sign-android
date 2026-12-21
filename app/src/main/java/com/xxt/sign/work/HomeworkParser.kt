@@ -123,7 +123,8 @@ object HomeworkParser {
         }
         if (qid.isBlank()) return null
 
-        val total = parseTotal(doc)
+        val knownTotal = parseTotal(doc)
+        val total = knownTotal ?: 1
         val fields = parseFormFields(doc)
         val rawIndex = fields["index"]?.toIntOrNull()
             ?: doc.selectFirst("input#index")?.attr("value")?.toIntOrNull() ?: index
@@ -141,6 +142,21 @@ object HomeworkParser {
         val record = validAnswerId(fields["workRelationAnswerId"]).ifEmpty {
             validAnswerId(doc.selectFirst("input#answerId")?.attr("value"))
         }
+        val judge = type == WorkQuestion.TYPE_JUDGE
+        val controls = doc.select("form#submitTest input[type=checkbox][name]").filter { it.attr("name") == answerField }
+        val options = when {
+            judge -> judgeOptions(box, answerField)
+            controls.size > 1 -> controls.map { input ->
+                val key = input.attr("value")
+                WorkOption(key, input.closest("label, li, .Answer")?.text().orEmpty().ifBlank { key })
+            }
+            else -> parseOptions(box)
+        }
+        val confirmed = when {
+            judge -> options.size == 2 && options.distinctBy { it.key }.size == 2
+            type == 1 -> options.isNotEmpty() && options.all { it.key.length == 1 }
+            else -> true
+        }
 
         return HomeworkQuestion(
             workId = workId,
@@ -150,7 +166,10 @@ object HomeworkParser {
             type = type,
             typeName = typeName,
             stem = parseStem(box),
-            options = if (type == WorkQuestion.TYPE_JUDGE) judgeOptions(box, answerField) else parseOptions(box),
+            options = if (judge && !confirmed) listOf(WorkOption("true", "正确"), WorkOption("false", "错误")) else options,
+            totalKnown = knownTotal != null,
+            repeatedAnswerField = controls.size > 1,
+            valuesKnown = confirmed,
             pageIndex = rawIndex,
             formFields = fields,
             answerField = answerField,
@@ -178,7 +197,7 @@ object HomeworkParser {
                     else -> el.attr("value")
                 }
             }
-            out[name] = value
+            out[name] = if (el.attr("type").equals("checkbox", true)) out[name].orEmpty() + value else value
         }
         return out
     }
@@ -188,18 +207,17 @@ object HomeworkParser {
         val form = doc.selectFirst("form#submitTest") ?: doc
         if (form.selectFirst("input[name=answers$qid]") != null) return "answers$qid"
         if (form.selectFirst("input[name=answer$qid]") != null) return "answer$qid"
-        return form.select("input.answerInput[name], input[type=radio][name]")
+        return form.select("input.answerInput[name], input[type=radio][name], input[type=checkbox][name]")
             .map { it.attr("name") }.distinct().singleOrNull().orEmpty()
     }
 
-    private fun parseTotal(doc: Document): Int {
-        val exact = Regex("^\\d+\\s*/\\s*\\d+$")
-        val b = doc.select("b").firstOrNull { exact.matches(it.text().trim()) }
-            ?: doc.select("span.focusSpan").firstOrNull { FRACTION.containsMatchIn(it.text()) }
-            ?: return 1
-        val m = FRACTION.find(b.text()) ?: return 1
-        val total = m.groupValues[2].toIntOrNull() ?: return 1
-        return total.coerceAtLeast(1)
+    private fun parseTotal(doc: Document): Int? {
+        val fraction = doc.select("b, span.focusSpan")
+            .filter { it.closest(".timuStyle, .Answer") == null }
+            .firstNotNullOfOrNull { FRACTION.matchEntire(it.text().trim()) }
+        return (fraction?.groupValues?.get(2)
+            ?: doc.selectFirst("input#totalQuestionNum, input[name=totalQuestionNum]")?.attr("value"))
+            ?.toIntOrNull()?.takeIf { it > 0 }
     }
 
     private fun parseTypeName(box: Element, doc: Document): String {
@@ -221,27 +239,38 @@ object HomeworkParser {
     /** 判断题的显示文字和提交值分开处理。页面有明确的取值时按原值回传。 */
     private fun judgeOptions(box: Element, answerField: String): List<WorkOption> {
         val options = linkedMapOf<String, WorkOption>()
-        for (el in box.select("[orichoice], input[type=radio], [data-value], span[data], .Answer[data]")) {
+        val radios = box.select("input[type=radio]").filter { it.attr("name") == answerField }
+        val choices = if (radios.isNotEmpty()) radios else box.select(
+            ".Answer [orichoice], .Answer[orichoice], .Answer [data-value], .Answer[data-value], .Answer[data], .Answer span[data], [orichoice]"
+        )
+        for (el in choices) {
             if (el.tagName() == "input" && el.attr("name") != answerField) continue
             val key = el.attr("orichoice").ifBlank { el.attr("value") }
                 .ifBlank { el.attr("data-value") }.ifBlank { el.attr("data").substringBefore('|') }.trim()
-            val label = el.attr("aria-label").ifBlank { el.closest("label, .Answer, li")?.text().orEmpty() }
+            val label = el.attr("aria-label").ifBlank {
+                el.closest("label, .Answer, li")?.text().orEmpty()
+            }.ifBlank {
+                box.select("label[for]").firstOrNull { it.attr("for") == el.id() }?.text().orEmpty()
+            }
             val positive = when (key.lowercase()) {
                 "true", "t", "正确", "对", "√" -> true
                 "false", "f", "错误", "错", "×" -> false
                 "a", "b", "0", "1", "2" -> when {
-                    label.contains('错') || label.contains('×') -> false
+                    label.contains("不正确") || label.contains("不对") || label.contains('错') || label.contains('×') -> false
                     label.contains('对') || label.contains("正确") || label.contains('√') -> true
-                    else -> key == "1" || key.equals("A", ignoreCase = true)
+                    else -> continue
                 }
                 else -> continue
             }
             val text = if (positive) "正确" else "错误"
+            if (options[text]?.key?.let { it != key } == true) return emptyList()
             options[text] = WorkOption(key, text)
         }
-        if (options.size == 2) return options.values.toList()
-        // 仅渲染正误图标的页面没有 orichoice，沿用判断题的布尔表单值。
-        return listOf(WorkOption("true", "正确"), WorkOption("false", "错误"))
+        if (options.size == 2 || radios.isNotEmpty()) return options.values.toList()
+        // 无文字图标仅在表单提供了确定的布尔值时允许写回。
+        val stored = (box.ownerDocument() ?: box).select("form#submitTest input[name]").firstOrNull { it.attr("name") == answerField }?.attr("value")
+        return if (stored in setOf("true", "false"))
+            listOf(WorkOption("true", "正确"), WorkOption("false", "错误")) else emptyList()
     }
 
     private fun parseOptions(box: Element): List<WorkOption> {

@@ -7,18 +7,21 @@ import com.xxt.sign.net.get
 import com.xxt.sign.net.postForm
 import com.xxt.sign.study.RequestLimiter
 import com.xxt.sign.study.SessionExpiredException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 /**
  * 提交结果。
- * [raw] 是服务端原文，失败时日志里必须原样打出来（只有一句人话没法排障）。
+ * 无法确认结果时只允许回查，不自动重发。
  */
 data class SubmitResult(
     val ok: Boolean,
     val message: String,
-    val raw: String = ""
+    val raw: String = "",
+    val uncertain: Boolean = false
 )
 
 /**
@@ -42,7 +45,9 @@ class WorkApi(private val session: CxSession) {
     /** 拉一份卷子。返回 HTML 片段（已交卷时会是 record 页） */
     suspend fun fetch(job: WorkJob): String = withContext(Dispatchers.IO) {
         limiter.acquire()
-        val body = c.get(workUrl(job), mapOf("Referer" to referer(job))).body
+        val response = c.get(workUrl(job), mapOf("Referer" to referer(job)))
+        check(response.ok && response.body.isNotBlank()) { "读取试卷失败" }
+        val body = response.body
         checkLogin(body)
         body
     }
@@ -89,6 +94,7 @@ class WorkApi(private val session: CxSession) {
         limiter.acquire()
         val form = SubmitForm.build(page, answers, storeOnly)
         val url = SubmitForm.url(page)
+        currentCoroutineContext().ensureActive()
         val r = c.postForm(
             url,
             form,
@@ -100,27 +106,13 @@ class WorkApi(private val session: CxSession) {
         )
         checkLogin(r.body)
         val j = runCatching { JSONObject(r.body) }.getOrNull()
-        if (j == null) {
-            LogStore.add("[测验] 提交返回异常（HTTP ${r.code}）：${r.body.take(300)}", false)
-            return@withContext SubmitResult(false, "提交返回异常（HTTP ${r.code}）", r.body)
+        if (!r.ok || j == null || !j.has("status")) {
+            return@withContext SubmitResult(false, "提交结果未确认（HTTP ${r.code}）", uncertain = true)
         }
-        // status 可能是 true/false、1/0 或 "true"/"false"，逐种兼容；不能只看 optBoolean
-        val status = j.opt("status")
-        val okFlag = when (status) {
-            is Boolean -> status
-            is Number -> status.toInt() != 0
-            is String -> status.equals("true", true) || status == "1"
-            else -> false
-        }
-        val rawMsg = j.optString("msg").ifBlank { if (okFlag) "提交成功" else "提交失败" }
-        // 个别情况下服务端 status=true 但 msg 明确写了失败/异常，以 msg 为准，避免 UI 假“已提交”
-        val ok = okFlag && !rawMsg.contains("失败") && !rawMsg.contains("异常")
-        val msg = if (ok) rawMsg else rawMsg.ifBlank { "提交失败" }
-        if (!ok) {
-            // 真机排障用：服务端原话一定要进日志，不要只剩一句「提交失败」
-            LogStore.add("[测验] 提交被拒：$msg｜服务端原文：${r.body.take(300)}", false)
-        }
-        SubmitResult(ok, msg, r.body)
+        val msg = j.optString("msg").trim()
+        val ok = j.optString("status").lowercase() in setOf("true", "1") &&
+            !Regex("失败|异常|无效|验证|错误|未成功|拒绝").containsMatchIn(msg)
+        SubmitResult(ok, msg.ifBlank { if (ok) "提交成功" else "提交失败" })
     }
 
     /**
@@ -132,8 +124,12 @@ class WorkApi(private val session: CxSession) {
      */
     suspend fun recordList(job: WorkJob): RecordSummary = withContext(Dispatchers.IO) {
         limiter.acquire()
-        val body = c.get(workUrl(job), mapOf("Referer" to referer(job))).body
+        val response = c.get(workUrl(job), mapOf("Referer" to referer(job)))
+        check(response.ok && response.body.isNotBlank()) { "读取提交记录失败" }
+        val body = response.body
         checkLogin(body)
+        val page = WorkParser.parse(body)
+        check(page.submitted) { "未确认已交卷记录" }
         RecordParser.parseList(body)
     }
 

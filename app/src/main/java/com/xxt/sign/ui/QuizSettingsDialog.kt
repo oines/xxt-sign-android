@@ -58,7 +58,8 @@ object QuizSettingsDialog {
         val v = DialogQuizSettingsBinding.inflate(fragment.layoutInflater)
         // 历史配置里可能是 "llm"（已删掉的「纯大模型」选项），统一映射到 off
         val stored = Settings.quizProvider.trim().lowercase()
-        var chosen = providerOptions.firstOrNull { it.value == stored }
+        val initial = if (stored in setOf("llm", "off+llm", "", "none", "disable")) "off" else stored
+        var chosen = providerOptions.firstOrNull { it.value == initial }
             ?: providerOptions.firstOrNull { it.value == "auto" }
             ?: providerOptions[0]
 
@@ -84,15 +85,19 @@ object QuizSettingsDialog {
             v.bankFields.visibility = if (chosen.bank) View.VISIBLE else View.GONE
             updateWarn()
         }
-        dropdown.setOnItemClickListener { _, _, position, _ ->
-            chosen = providerOptions.getOrElse(position) { providerOptions[1] }
+        val edits = mutableMapOf<String, Pair<String, String>>()
+        fun loadBank() {
+            val (endpoint, token) = edits[chosen.value] ?: Settings.bankSettings(chosen.value)
+            v.etEndpoint.setText(endpoint.ifBlank { defaultEndpointFor(chosen.value) })
+            v.etToken.setText(token)
             syncBankFields()
-            if (v.etEndpoint.text.isNullOrBlank()) v.etEndpoint.setText(defaultEndpointFor(chosen.value))
         }
-        syncBankFields()
-
-        v.etEndpoint.setText(Settings.quizEndpoint.ifBlank { defaultEndpointFor(chosen.value) })
-        v.etToken.setText(Settings.quizToken)
+        dropdown.setOnItemClickListener { _, _, position, _ ->
+            edits[chosen.value] = v.etEndpoint.text.toString() to v.etToken.text.toString()
+            chosen = providerOptions[position]
+            loadBank()
+        }
+        loadBank()
         v.etQMin.setText(Settings.quizPerQuestionMin.toString())
         v.etQMax.setText(Settings.quizPerQuestionMax.toString())
         v.etSMin.setText(Settings.quizSubmitWaitMin.toString())
@@ -153,9 +158,7 @@ object QuizSettingsDialog {
                 val provider = chosen.value
                 val endpoint = v.etEndpoint.text?.toString()?.trim().orEmpty()
                     .ifBlank { defaultEndpointFor(provider) }
-                Settings.quizProvider = provider
-                Settings.quizEndpoint = endpoint
-                Settings.quizToken = v.etToken.text?.toString()?.trim().orEmpty()
+                Settings.selectBank(provider, endpoint, v.etToken.text?.toString()?.trim().orEmpty())
                 Settings.quizLlmEnabled = v.swLlm.isChecked
                 Settings.quizLlmFallback = v.swLlmFallback.isChecked
                 Settings.quizWebSearch = v.swWebSearch.isChecked

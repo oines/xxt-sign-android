@@ -75,7 +75,7 @@ class HomeworkFragment : Fragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         b.homeworkRecycler.layoutManager = LinearLayoutManager(requireContext())
         b.homeworkRecycler.adapter = adapter
-        b.btnHomeworkRefresh.setOnClickListener { load(force = true) }
+        b.btnHomeworkRefresh.setOnClickListener { load(force = true, refreshCourses = true) }
         b.btnHomeworkFilter.setOnClickListener { showCourseFilter() }
         b.btnHomeworkSettings.setOnClickListener { QuizSettingsDialog.show(this) }
 
@@ -130,7 +130,7 @@ class HomeworkFragment : Fragment() {
 
     // ------------------------------------------------------------ 加载
 
-    private fun load(force: Boolean) {
+    private fun load(force: Boolean, refreshCourses: Boolean = false) {
         val acc = AccountStore.get(Settings.studyAccountId) ?: return refreshAccount()
         if (acc.id != accountId) return refreshAccount()
         loadJob?.cancel()
@@ -142,12 +142,13 @@ class HomeworkFragment : Fragment() {
         setBusy(true, "正在读取课程…")
         loadJob = viewLifecycleOwner.lifecycleScope.launch {
             try {
-                val cached = withContext(Dispatchers.IO) { StudyCourseStore.load(acc.id)?.courses.orEmpty() }
-                knownCourses = cached.map { HomeworkCourse(it.courseId, it.clazzId, it.cpi, it.title) }
+                val snapshot = withContext(Dispatchers.IO) { StudyCourseStore.load(acc.id) }
+                val stale = snapshot == null || System.currentTimeMillis() - snapshot.savedAt !in 0 until COURSE_CACHE_MS
+                knownCourses = snapshot?.courses.orEmpty().map { HomeworkCourse(it.courseId, it.clazzId, it.cpi, it.title) }
                 updateFilterButton()
                 val existing = cache
                 val keys = if (filter.isEmpty()) knownCourses.map { it.key }.toSet() else filter
-                if (!force && existing != null && existing.accountId == acc.id && keys.isNotEmpty() &&
+                if (!force && !stale && existing != null && existing.accountId == acc.id && keys.isNotEmpty() &&
                     existing.courses.containsAll(keys) && System.currentTimeMillis() - existing.at in 0 until CACHE_MS
                 ) {
                     allItems = existing.items.filter { it.course.key in keys }
@@ -160,15 +161,25 @@ class HomeworkFragment : Fragment() {
                 status("正在准备账号…")
                 val (session, err) = SignEngine.sessionFor(acc)
                 checkNotNull(session) { err.ifBlank { "账号不可用，请重新登录" } }
-                if (knownCourses.isEmpty() || !knownCourses.map { it.key }.containsAll(filter)) {
+                val problems = mutableListOf<String>()
+                if (refreshCourses || stale || knownCourses.isEmpty() || !knownCourses.map { it.key }.containsAll(filter)) {
                     status("正在获取课程列表…")
-                    knownCourses = withContext(Dispatchers.IO) {
-                        val courses = StudyApi(session).getCourses()
-                        if (courses.isNotEmpty()) {
-                            StudyCourseStore.saveCourses(acc.id, courses, StudyCourseStore.load(acc.id)?.chapters.orEmpty())
+                    val refreshed = try {
+                        withContext(Dispatchers.IO) {
+                            val courses = StudyApi(session).getCourses()
+                            if (courses.isNotEmpty()) {
+                                StudyCourseStore.saveCourses(acc.id, courses, StudyCourseStore.load(acc.id)?.chapters.orEmpty())
+                            }
+                            courses.map { HomeworkCourse(it.courseId, it.clazzId, it.cpi, it.title) }
                         }
-                        courses.map { HomeworkCourse(it.courseId, it.clazzId, it.cpi, it.title) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        emptyList()
                     }
+                    if (refreshed.isNotEmpty()) knownCourses = refreshed
+                    else problems += "课程更新失败，暂用缓存"
+                    updateFilterButton()
                 }
                 check(knownCourses.isNotEmpty()) { "未读到课程，请刷新重试" }
                 val scope = knownCourses.filter { filter.isEmpty() || it.key in filter }
@@ -176,7 +187,6 @@ class HomeworkFragment : Fragment() {
                 val hw = HomeworkApi(session)
                 val found = linkedMapOf<String, HomeworkItem>()
                 val completed = mutableListOf<HomeworkItem>()
-                val problems = mutableListOf<String>()
                 if (filter.size > scope.size) problems += "有 ${filter.size - scope.size} 门所选课程不在当前课程列表中"
                 var pages = 0
                 fun publish() {
@@ -204,28 +214,26 @@ class HomeworkFragment : Fragment() {
                         problems += "${course.title}：${e.message ?: "列表读取失败"}"
                     }
                 }
-                // 状态补充不能阻塞首屏，也不能因摘要缺失就隐藏作业。
-                val pending = completed + found.values
-                pending.forEachIndexed { i, item ->
+                // 未交作业点开时读取题型。成绩补充可被刷新、筛选或切换账号立即取消。
+                setBusy(false, "")
+                val unsubmittedCount = found.size
+                var changes = 0
+                completed.forEachIndexed { i, item ->
                     if (acc.id != Settings.studyAccountId) return@launch
-                    status("已读取 ${pending.size} 份作业，正在补充成绩和题型 ${i + 1}/${pending.size}")
+                    status("未交 $unsubmittedCount 份 · 正在补充成绩 ${i + 1}/${completed.size}")
                     val r = hw.resolve(item.course, item.workId)
                     if (acc.id != Settings.studyAccountId) return@launch
-                    when {
-                        !r.readable -> {
-                            problems += "${item.title}：${r.message}"
-                            found[item.key] = item
-                        }
-                        item.unsubmitted && r.types?.choiceCount == 0 -> found.remove(item.key)
-                        item.submitted -> {
-                            val scored = item.copy(score = r.score, redoable = r.redoable, answerId = r.answerId)
-                            if (scored.score.isNotBlank() && !scored.belowFull) return@forEachIndexed
-                            found[item.key] = scored
-                        }
-                        else -> return@forEachIndexed
+                    val scored = if (r.readable) {
+                        item.copy(score = r.score, redoable = r.redoable && r.answerId.isNotBlank(), answerId = r.answerId)
+                    } else {
+                        problems += "${item.title}：${r.message}"
+                        item
                     }
-                    publish()
+                    if (scored.score.isNotBlank() && !scored.belowFull) return@forEachIndexed
+                    found[item.key] = scored
+                    if (++changes == 1 || changes % 5 == 0) publish()
                 }
+                if (changes > 0) publish()
                 if (acc.id != Settings.studyAccountId) return@launch
                 if (problems.isEmpty()) {
                     cache = ListCache(acc.id, scope.map { it.key }.toSet(), allItems, System.currentTimeMillis())
@@ -459,9 +467,18 @@ class HomeworkFragment : Fragment() {
                 val r = hw.redo(item.course, item.workId, item.answerId)
                 if (ownerId != Settings.studyAccountId) return@launch
                 if (!r.ok) {
-                    status("重做失败：${r.message}")
-                    Toast.makeText(requireContext(), "重做失败：${r.message}", Toast.LENGTH_LONG).show()
+                    val reason = if (r.uncertain) r.message else "重做失败：${r.message}"
+                    if (r.uncertain) {
+                        allItems = allItems.map { if (it.key == item.key) it.copy(redoable = false) else it }
+                        applyFilter()
+                    }
+                    status(reason)
+                    Toast.makeText(requireContext(), reason, Toast.LENGTH_LONG).show()
                     return@launch
+                }
+                com.xxt.sign.work.HomeworkDrafts(requireContext(), ownerId, item.course, item.workId).apply {
+                    awaitingConfirmation = false
+                    clear()
                 }
                 LogStore.add("[作业] ${acc.display}：重做 ${item.course.title}《${item.title}》")
                 Toast.makeText(requireContext(), "已重做，正在打开…", Toast.LENGTH_SHORT).show()
@@ -489,6 +506,7 @@ class HomeworkFragment : Fragment() {
 
     private companion object {
         const val CACHE_MS = 10 * 60 * 1000L
+        const val COURSE_CACHE_MS = 30 * 60 * 1000L
         var cache: ListCache? = null
     }
 }

@@ -8,6 +8,7 @@ import com.xxt.sign.core.LogStore
 import com.xxt.sign.databinding.ItemAccountBinding
 
 class AccountAdapter(
+    private val onRefresh: (Account) -> Unit,
     private val onRelogin: (Account) -> Unit,
     private val onDelete: (Account) -> Unit,
     private val onStudySelect: (Account) -> Unit
@@ -33,10 +34,22 @@ class AccountAdapter(
         fun bind(a: Account) {
             b.tvName.text = a.display
             val sb = StringBuilder()
-            if (a.display != a.phone) sb.append("手机号 ").append(a.phone).append(" · ")
-            sb.append(if (a.hasSession) "登录状态：已登录" else "登录状态：未登录")
-            if (a.lastLoginAt > 0) sb.append(" · 上次登录 ${LogStore.fullTime(a.lastLoginAt)}")
+            if (a.name.isNotBlank()) sb.append(a.maskedPhone).append(" · ")
+            sb.append(when (a.authType) {
+                Account.AUTH_SMS -> "短信验证码"
+                Account.AUTH_WEB -> "网页登录"
+                else -> "密码登录"
+            })
+            sb.append(" · ").append(when (a.status) {
+                Account.Status.VALID -> "已登录"
+                Account.Status.EXPIRED -> "登录已失效"
+                Account.Status.UNAVAILABLE -> "状态待确认"
+                Account.Status.UNCHECKED -> if (a.hasSession) "待验证" else "未登录"
+            })
+            if (a.lastLoginAt > 0) sb.append("\n上次登录 ${LogStore.fullTime(a.lastLoginAt)}")
             if (a.lastError.isNotBlank()) sb.append("\n⚠ ${a.lastError}")
+            else if (a.name.isBlank() && a.hasSession) sb.append("\n未获取到真实姓名，可刷新资料")
+            b.btnRefreshProfile.setOnClickListener { onRefresh(a) }
             b.tvDetail.text = sb.toString()
             b.btnRelogin.setOnClickListener { onRelogin(a) }
             b.btnDelete.setOnClickListener { onDelete(a) }

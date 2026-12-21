@@ -39,8 +39,7 @@ class QuizDetailActivity : AppCompatActivity() {
     private var ticker: CountDownTimer? = null
     private var tickerAnchor = ""
 
-    /** 题目 qid -> 渲染时用到的选项，供多选点击时重新计算已选集合 */
-    private val optionCache = mutableMapOf<String, List<WorkOption>>()
+    private var displayed: QuizQuestionLive? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -51,8 +50,7 @@ class QuizDetailActivity : AppCompatActivity() {
         b.btnDetailPrev.setOnClickListener { move(-1) }
         b.btnDetailNext.setOnClickListener { move(1) }
         b.btnDetailSkip.setOnClickListener {
-            QuizRunManager.skipWait()
-            showStatus("已跳过本题等待，继续下一题…")
+            displayed?.let { if (QuizRunManager.skipWait(it.paper, it.qid)) showStatus("已跳过本题等待") }
         }
         b.btnDetailSubmit.setOnClickListener { confirmSubmit() }
 
@@ -73,13 +71,15 @@ class QuizDetailActivity : AppCompatActivity() {
 
     /** 手动交卷：不再等剩余题目，当前已识别/已手改的答案立即提交，未答的题留空 */
     private fun confirmSubmit() {
-        if (!QuizRunManager.isRunning()) return
+        val q = displayed ?: return
+        val state = QuizRunManager.state.value
+        if (!state.canEdit(q.paper)) return
+        val action = if (state.storeOnly) "暂存" else "交卷"
         MaterialAlertDialogBuilder(this)
-            .setTitle("提前交卷")
-            .setMessage("当前还没答的题会留空，确定现在交卷？")
-            .setPositiveButton("交卷") { _, _ ->
-                QuizRunManager.submitNow()
-                showStatus("正在提交当前答案…")
+            .setTitle("提前$action")
+            .setMessage("《${q.chapterTitle}》还没答的题会留空，确定现在$action？")
+            .setPositiveButton(action) { _, _ ->
+                if (!QuizRunManager.submitNow(q.paper)) showStatus("这份测验已经结束或正在提交")
             }
             .setNegativeButton("取消", null)
             .show()
@@ -90,7 +90,9 @@ class QuizDetailActivity : AppCompatActivity() {
     }
 
     private fun render(s: QuizRunManager.State) {
+        if (s.accountId != com.xxt.sign.core.Settings.studyAccountId) return finish()
         val list = s.questions
+        displayed = null
         if (list.isEmpty()) {
             ticker?.cancel()
             ticker = null
@@ -125,7 +127,8 @@ class QuizDetailActivity : AppCompatActivity() {
 
         if (followLatest || index !in list.indices) index = list.lastIndex
         val q = list[index]
-        val effectiveAnswer = s.overrides[q.qid] ?: q.answer
+        displayed = q
+        val effectiveAnswer = q.answer
 
         b.tvDetailIndex.text = "${index + 1}/${list.size}"
         b.btnDetailPrev.isEnabled = index > 0
@@ -155,6 +158,8 @@ class QuizDetailActivity : AppCompatActivity() {
 
         b.tvDetailStem.text = displayStem
         buildOptions(q, displayOptions, effectiveAnswer)
+        for (i in 0 until b.llDetailOptions.childCount)
+            b.llDetailOptions.getChildAt(i).isEnabled = s.canEdit(q.paper)
         b.tvDetailLlm.text = llmText(q, effectiveAnswer)
         b.tvDetailSearch.visibility = if (q.searchSummary.isBlank()) View.GONE else View.VISIBLE
         b.tvDetailSearch.text = if (q.searchSummary.isBlank()) {
@@ -170,21 +175,21 @@ class QuizDetailActivity : AppCompatActivity() {
 
     /** 运行中才允许手动跳题/提前交卷 */
     private fun updateActions(s: QuizRunManager.State) {
-        val running = s.running
-        b.btnDetailSkip.visibility = if (running) View.VISIBLE else View.GONE
-        b.btnDetailSubmit.visibility = if (running) View.VISIBLE else View.GONE
-        b.btnDetailSkip.isEnabled = running
-        b.btnDetailSubmit.isEnabled = running
+        val q = displayed
+        val editable = q != null && s.canEdit(q.paper)
+        b.btnDetailSkip.visibility = if (editable && s.detail?.qid == q?.qid &&
+            s.waitLabel == "本题停留" && s.waitUntil > System.currentTimeMillis()) View.VISIBLE else View.GONE
+        b.btnDetailSubmit.visibility = if (editable) View.VISIBLE else View.GONE
+        b.btnDetailSubmit.text = if (s.storeOnly) "提前暂存" else "提前交卷"
     }
 
     private fun buildOptions(q: QuizQuestionLive, options: List<WorkOption>, effectiveAnswer: String) {
         b.llDetailOptions.removeAllViews()
-        optionCache[q.qid] = options
         when (q.type) {
             WorkQuestion.TYPE_JUDGE -> {
                 val judge = judgeValue(effectiveAnswer)
-                addOption("正确", "true", judge == "true", radio = true, qid = q.qid)
-                addOption("错误", "false", judge == "false", radio = true, qid = q.qid)
+                addOption("正确", "true", judge == "true", true, q, options)
+                addOption("错误", "false", judge == "false", true, q, options)
             }
             WorkQuestion.TYPE_SINGLE, WorkQuestion.TYPE_MULTI -> {
                 if (options.isEmpty()) {
@@ -202,8 +207,8 @@ class QuizDetailActivity : AppCompatActivity() {
                                 optionMatches(effectiveAnswer, option.key, option.text)
                             },
                             radio = !multi,
-                            qid = q.qid,
-                            optionText = option.text
+                            question = q,
+                            options = options
                         )
                     }
                 }
@@ -221,8 +226,8 @@ class QuizDetailActivity : AppCompatActivity() {
         value: String,
         checked: Boolean,
         radio: Boolean,
-        qid: String,
-        optionText: String = ""
+        question: QuizQuestionLive,
+        options: List<WorkOption>
     ) {
         val view: View = if (radio) {
             MaterialRadioButton(this).apply {
@@ -230,7 +235,7 @@ class QuizDetailActivity : AppCompatActivity() {
                 this.text = text
                 isChecked = checked
                 setPadding(dp(4), dp(6), dp(4), dp(6))
-                setOnClickListener { choose(qid, value) }
+                setOnClickListener { choose(question, value) }
             }
         } else {
             MaterialCheckBox(this).apply {
@@ -239,12 +244,9 @@ class QuizDetailActivity : AppCompatActivity() {
                 isChecked = checked
                 setPadding(dp(4), dp(6), dp(4), dp(6))
                 setOnClickListener {
-                    val current = QuizRunManager.state.value.overrides[qid]
-                        ?: QuizRunManager.state.value.questions.firstOrNull { it.qid == qid }?.answer
-                        ?: ""
-                    val keys = matchedKeys(current, optionCache[qid].orEmpty()).toMutableSet()
+                    val keys = matchedKeys(question.answer, options).toMutableSet()
                     if (isChecked) keys.add(value) else keys.remove(value)
-                    choose(qid, keys.sorted().joinToString(""))
+                    choose(question, keys.sorted().joinToString(""))
                 }
             }
         }
@@ -253,8 +255,8 @@ class QuizDetailActivity : AppCompatActivity() {
         if (checked && view is CompoundButton) view.isChecked = true
     }
 
-    private fun choose(qid: String, value: String) {
-        QuizRunManager.setAnswerOverride(qid, value)
+    private fun choose(q: QuizQuestionLive, value: String) {
+        QuizRunManager.setAnswerOverride(q.paper, q.qid, value)
         render(QuizRunManager.state.value)
     }
 
@@ -352,14 +354,14 @@ class QuizDetailActivity : AppCompatActivity() {
 
     private fun updateWait(s: QuizRunManager.State, q: QuizQuestionLive) {
         // 题干刚解析出来、还在查题库/大模型：先把详情显示出来，不要显示成“已停止”
-        if (s.running && s.searching && s.detail?.qid == q.qid) {
+        if (s.running && s.searching && s.paper == q.paper && s.detail?.qid == q.qid) {
             ticker?.cancel()
             ticker = null
             tickerAnchor = ""
             b.tvDetailWait.text = "识别题目中…"
             return
         }
-        val isCurrent = s.running && s.detail?.qid == q.qid && s.waitUntil > 0L
+        val isCurrent = s.canEdit(q.paper) && s.detail?.qid == q.qid && s.waitUntil > 0L
         if (!isCurrent) {
             ticker?.cancel()
             ticker = null
@@ -373,7 +375,7 @@ class QuizDetailActivity : AppCompatActivity() {
             return
         }
 
-        val anchor = "${q.qid}|${s.waitUntil}|${s.waitLabel}"
+        val anchor = "${q.paper}|${q.qid}|${s.waitUntil}|${s.waitLabel}"
         if (anchor == tickerAnchor) return
         tickerAnchor = anchor
         ticker?.cancel()
@@ -381,7 +383,7 @@ class QuizDetailActivity : AppCompatActivity() {
         ticker = object : CountDownTimer(remaining, 1000L) {
             override fun onTick(millisUntilFinished: Long) {
                 val live = QuizRunManager.state.value
-                if (!live.running || live.detail?.qid != q.qid) {
+                if (!live.canEdit(q.paper) || live.detail?.qid != q.qid) {
                     cancel()
                     return
                 }
@@ -391,7 +393,7 @@ class QuizDetailActivity : AppCompatActivity() {
 
             override fun onFinish() {
                 val live = QuizRunManager.state.value
-                if (live.running && live.detail?.qid == q.qid) {
+                if (live.canEdit(q.paper) && live.detail?.qid == q.qid) {
                     b.tvDetailWait.text = "${live.waitLabel.ifBlank { "等待" }} 0s"
                 }
             }

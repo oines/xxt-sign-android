@@ -9,7 +9,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
-import com.xxt.sign.R
+import com.xxt.sign.core.Account
 import com.xxt.sign.core.AccountStore
 import com.xxt.sign.databinding.ActivityWebAuthBinding
 import com.xxt.sign.net.CxSession
@@ -25,17 +25,25 @@ class WebAuthActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityWebAuthBinding
 
-    private val accountId: String get() = intent.getStringExtra(EXTRA_ACCOUNT_ID).orEmpty()
+    private var original: Account? = null
+    private lateinit var candidate: Account
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityWebAuthBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        binding.toolbar.title = intent.getStringExtra(EXTRA_TITLE) ?: "人工验证"
+        val phone = intent.getStringExtra(EXTRA_PHONE).orEmpty()
+        val accountId = intent.getStringExtra(EXTRA_ACCOUNT_ID)
+        original = accountId?.let { AccountStore.get(it) }
+        if (!Regex("[0-9]{11}").matches(phone) || (accountId != null && original?.phone != phone)) {
+            finish()
+            return
+        }
+        candidate = (original ?: Account(phone = phone, schild = Account.newSchild(),
+            deviceModel = Account.newDeviceModel())).forLogin(Account.AUTH_WEB)
+        binding.toolbar.title = "网页登录 · ${candidate.maskedPhone}"
         binding.toolbar.setNavigationOnClickListener { finish() }
-
-        val url = intent.getStringExtra(EXTRA_URL).orEmpty()
 
         val web = binding.web
         web.settings.javaScriptEnabled = true
@@ -51,34 +59,37 @@ class WebAuthActivity : AppCompatActivity() {
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(web, true)
 
-        // 把这个账号已有的 Cookie 注进 WebView，页面就是已登录状态
-        AccountStore.get(accountId)?.let { acc ->
-            val session = CxSession(acc)
-            session.jar.all().forEach { c ->
-                val host = c.domain.removePrefix(".")
-                runCatching { cm.setCookie("https://$host", "${c.name}=${c.value}; path=/") }
+        // 不沿用上次网页认证的身份。原账号只在验证通过且本人点完成后更新。
+        binding.btnDone.isEnabled = false
+        cm.removeAllCookies {
+            if (!isFinishing && !isDestroyed) {
+                web.loadUrl(URL_LOGIN)
+                binding.btnDone.isEnabled = true
             }
-            cm.flush()
         }
-
-        web.loadUrl(url)
-
-        binding.btnDone.setOnClickListener { finishWith(true) }
-        binding.btnFail.setOnClickListener { finishWith(false) }
+        binding.btnDone.setOnClickListener { confirmLogin() }
+        binding.btnFail.setOnClickListener { finish() }
     }
 
-    private fun finishWith(ok: Boolean) {
+    private fun confirmLogin() {
         binding.btnDone.isEnabled = false
+        binding.tvTip.text = "正在核对登录状态…"
         lifecycleScope.launch {
-            val okNow = withContext(Dispatchers.IO) { harvestAndCheck() }
-            setResult(if (ok && okNow) RESULT_OK else RESULT_CANCELED)
+            val acc = candidate.copy()
+            val valid = withContext(Dispatchers.IO) { harvestAndCheck(acc) }
+            if (isFinishing || isDestroyed) return@launch
+            val error = if (valid) AccountStore.saveLogin(original, acc) else "登录未确认，请检查网络并在网页中完成登录"
+            if (error.isNotEmpty()) {
+                binding.tvTip.text = error
+                binding.btnDone.isEnabled = true
+                return@launch
+            }
+            setResult(RESULT_OK)
             finish()
         }
     }
 
-    /** 把 WebView 里所有 .chaoxing.com 的 Cookie 收回账号，再校验会话 */
-    private suspend fun harvestAndCheck(): Boolean {
-        val acc = AccountStore.get(accountId) ?: return false
+    private suspend fun harvestAndCheck(acc: Account): Boolean {
         val session = CxSession(acc)
         val cm = CookieManager.getInstance()
 
@@ -92,15 +103,12 @@ class WebAuthActivity : AppCompatActivity() {
             }
         }
 
-        val valid = session.adoptCookies()
-        AccountStore.upsert(acc)
-        return valid
+        return session.adoptCookies()
     }
 
     companion object {
         private const val EXTRA_ACCOUNT_ID = "account_id"
-        private const val EXTRA_URL = "url"
-        private const val EXTRA_TITLE = "title"
+        private const val EXTRA_PHONE = "phone"
 
         private val HOSTS = listOf(
             "chaoxing.com",
@@ -114,15 +122,9 @@ class WebAuthActivity : AppCompatActivity() {
         const val URL_LOGIN =
             "https://passport2.chaoxing.com/mlogin?fid=&newversion=true&refer=http%3A%2F%2Fi.chaoxing.com"
 
-        fun intent(ctx: Context, accountId: String, url: String, title: String): Intent =
+        fun intent(ctx: Context, phone: String, accountId: String?): Intent =
             Intent(ctx, WebAuthActivity::class.java)
                 .putExtra(EXTRA_ACCOUNT_ID, accountId)
-                .putExtra(EXTRA_URL, url)
-                .putExtra(EXTRA_TITLE, title)
-
-        /** 官方 PC 签到页，带上活动参数后人可以手动完成整个签到流程 */
-        fun signUrl(courseId: String, classId: String, aid: String, fid: String, uid: String): String =
-            "https://mobilelearn.chaoxing.com/widget/sign/pcStuSignController/preSign" +
-                "?courseId=$courseId&classId=$classId&activePrimaryId=$aid&fid=${fid.ifBlank { "0" }}&uid=$uid"
+                .putExtra(EXTRA_PHONE, phone)
     }
 }

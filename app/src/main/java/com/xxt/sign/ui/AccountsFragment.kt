@@ -6,6 +6,9 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import androidx.appcompat.app.AlertDialog
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
@@ -14,7 +17,6 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.xxt.sign.R
 import com.xxt.sign.core.Account
 import com.xxt.sign.core.AccountStore
-import com.xxt.sign.core.LogStore
 import com.xxt.sign.core.Settings
 import com.xxt.sign.databinding.DialogAccountBinding
 import com.xxt.sign.databinding.FragmentAccountsBinding
@@ -30,58 +32,59 @@ class AccountsFragment : Fragment() {
     private val b get() = _b!!
 
     /** 人机验证回调：拿到 validate 后继续原来的动作 */
-    private var onCaptchaValidate: ((String) -> Unit)? = null
+    private var onCaptchaValidate: ((String?) -> Unit)? = null
+    private var loginDialog: AlertDialog? = null
+    private val refreshing = mutableSetOf<String>()
 
     private val captchaLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { res ->
         val v = res.data?.getStringExtra(CaptchaActivity.RESULT_VALIDATE)
         val cb = onCaptchaValidate
-        if (res.resultCode == android.app.Activity.RESULT_OK && !v.isNullOrBlank() && cb != null) {
-            cb(v)
-        } else {
-            toast("未完成人机验证")
-        }
+        onCaptchaValidate = null
+        cb?.invoke(v?.takeIf { res.resultCode == android.app.Activity.RESULT_OK && it.isNotBlank() })
     }
 
     private val webLoginLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { res ->
-        if (res.resultCode == android.app.Activity.RESULT_OK) toast("网页登录成功，会话已同步") else toast("未完成网页登录")
+        if (res.resultCode == android.app.Activity.RESULT_OK) toast("网页登录成功")
+        else toast("未完成网页登录，原账号未变更")
     }
 
     private val adapter by lazy {
         AccountAdapter(
+            onRefresh = { acc -> refresh(listOf(acc)) },
             onRelogin = { acc ->
-                if (acc.authType == Account.AUTH_SMS) {
-                    toast("${acc.display} 是验证码登录，请删除后重新用验证码添加")
-                } else {
-                    toast("正在重新登录 ${acc.display} …")
-                    viewLifecycleOwner.lifecycleScope.launch {
-                        val r = SignEngine.loginAll(listOf(acc)) { }.firstOrNull()
-                        toast(r?.detail ?: "完成")
-                    }
-                }
+                if (acc.id in refreshing) toast("正在刷新资料，请稍候")
+                else if (acc.authType == Account.AUTH_WEB) openWebLogin(acc.phone, acc)
+                else showAddDialog(acc)
             },
             onDelete = { acc ->
                 MaterialAlertDialogBuilder(requireContext())
                     .setTitle("删除账号")
                     .setMessage("确定删除 ${acc.display} 吗？")
                     .setPositiveButton("删除") { _, _ ->
+                        if (!AccountStore.remove(acc.id)) {
+                            toast("删除未完成，请稍后重试")
+                            return@setPositiveButton
+                        }
                         if (Settings.studyAccountId == acc.id) {
                             Settings.studyAccountId = ""
+                            com.xxt.sign.work.QuizRunManager.accountChanged("")
+                            Settings.saveQuizSelection(acc.id, emptySet())
                             Settings.studySelectedChapters = emptySet()
                         }
                         StudyCourseStore.clear(acc.id)
-                        AccountStore.remove(acc.id)
                     }
                     .setNegativeButton("取消", null)
                     .show()
             },
             onStudySelect = { acc ->
                 Settings.studyAccountId = acc.id
+                com.xxt.sign.work.QuizRunManager.accountChanged(acc.id)
                 (b.recycler.adapter as? AccountAdapter)?.submit(AccountStore.accounts.value, acc.id)
-                toast("已选择 ${acc.display} 用于刷课")
+                toast("已选择 ${acc.display} 用于刷课、测验和作业")
             }
         )
     }
@@ -95,14 +98,11 @@ class AccountsFragment : Fragment() {
         b.recycler.layoutManager = LinearLayoutManager(requireContext())
         b.recycler.adapter = adapter
         b.btnAdd.setOnClickListener { showAddDialog() }
-        b.btnRefreshAll.setOnClickListener {
-            val list = AccountStore.accounts.value
-            if (list.isEmpty()) return@setOnClickListener toast("还没有账号")
-            toast("正在刷新 ${list.size} 个账号的会话…")
-            viewLifecycleOwner.lifecycleScope.launch {
-                val rs = SignEngine.checkAll(list)
-                toast("会话正常 ${rs.count { it.ok }}/${rs.size}")
-            }
+        b.btnRefreshAll.setOnClickListener { refresh(AccountStore.accounts.value) }
+        if (AccountStore.locked) {
+            b.btnAdd.isEnabled = false
+            b.btnRefreshAll.isEnabled = false
+            b.tvEmpty.text = "账号存储暂时不可用，原数据已保留。请解锁设备后重启应用。"
         }
 
         viewLifecycleOwner.lifecycleScope.launch {
@@ -116,27 +116,58 @@ class AccountsFragment : Fragment() {
     }
 
     override fun onDestroyView() {
+        loginDialog?.dismiss()
+        loginDialog = null
+        onCaptchaValidate = null
+        refreshing.clear()
         super.onDestroyView()
         _b = null
     }
 
-    // ------------------------------------------------------------ 添加账号
+    private fun refresh(accounts: List<Account>) {
+        if (accounts.isEmpty()) return toast("请先添加账号")
+        if (accounts.any { it.id in refreshing }) return toast("正在刷新资料，请稍候")
+        val ids = accounts.map { it.id }.toSet()
+        refreshing.addAll(ids)
+        b.btnRefreshAll.isEnabled = false
+        b.btnRefreshAll.text = "刷新中…"
+        viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                val results = withContext(Dispatchers.IO) { SignEngine.checkAll(accounts) }
+                val unnamed = results.count { it.ok && AccountStore.get(it.accountId)?.name.isNullOrBlank() }
+                toast(results.singleOrNull()?.detail ?: "登录有效 ${results.count { it.ok }}/${results.size}，缺姓名 $unnamed 个")
+            } finally {
+                refreshing.removeAll(ids)
+                if (refreshing.isEmpty()) {
+                    _b?.btnRefreshAll?.isEnabled = true
+                    _b?.btnRefreshAll?.text = "刷新全部"
+                }
+            }
+        }
+    }
 
-    private fun showAddDialog() {
+    private fun showAddDialog(original: Account? = null) {
         val d = DialogAccountBinding.inflate(layoutInflater)
-        var mode = 0 // 0 密码，1 短信，2 网页
+        var mode = if (original?.authType == Account.AUTH_SMS) 1 else 0
+        var loginJob: Job? = null
+        var smsJob: Job? = null
+        var sending = false
+        if (original != null) {
+            d.etPhone.setText(original.phone)
+            d.etPhone.isEnabled = false
+        }
 
         fun applyMode() {
             d.tilPassword.visibility = if (mode == 0) View.VISIBLE else View.GONE
             d.rowSmsCode.visibility = if (mode == 1) View.VISIBLE else View.GONE
             d.tvHint.text = when (mode) {
-                1 -> "验证码登录不会把密码留在本机。若提示需要图形验证，请换「网页登录」。"
-                2 -> "网页登录最稳：直接用官方页面，遇到滑块/点选验证码手动过一下就行，也不需要存密码。"
-                else -> "登录后会自动记住，不用每次输密码。"
+                1 -> "请使用发到此手机号的短信验证码。"
+                2 -> "请在官方页面完成登录和人工验证。"
+                else -> "密码加密保存在本机，可用于登录失效后重新认证。"
             }
         }
 
-        d.toggleMode.check(R.id.btnModePwd)
+        d.toggleMode.check(if (mode == 1) R.id.btnModeSms else R.id.btnModePwd)
         d.toggleMode.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
             mode = when (checkedId) {
@@ -149,18 +180,35 @@ class AccountsFragment : Fragment() {
         applyMode()
 
         val dialog = MaterialAlertDialogBuilder(requireContext())
-            .setTitle("添加学习通账号")
+            .setTitle(if (original == null) "添加学习通账号" else "重新登录")
             .setView(d.root)
             .setPositiveButton("登录", null)
             .setNegativeButton("取消", null)
             .create()
+        loginDialog = dialog
+        dialog.setOnDismissListener {
+            loginJob?.cancel()
+            smsJob?.cancel()
+            onCaptchaValidate = null
+            if (loginDialog === dialog) loginDialog = null
+        }
         dialog.show()
+        val confirm = dialog.getButton(DialogInterface.BUTTON_POSITIVE)
+        fun setBusy(busy: Boolean) {
+            confirm.isEnabled = !busy
+            confirm.text = if (busy) "登录中…" else "登录"
+            d.etPhone.isEnabled = !busy && original == null
+            d.etPassword.isEnabled = !busy
+            d.etCode.isEnabled = !busy
+            for (i in 0 until d.toggleMode.childCount) d.toggleMode.getChildAt(i).isEnabled = !busy
+            d.btnSendCode.isEnabled = !busy && !sending && smsJob?.isActive != true
+        }
 
         dialog.window?.setSoftInputMode(
             android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         )
 
-        dialog.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+        confirm.setOnClickListener {
             d.tilPhone.error = null
             d.tilPassword.error = null
             val phone = d.etPhone.text?.toString()?.trim().orEmpty()
@@ -174,7 +222,11 @@ class AccountsFragment : Fragment() {
                 d.etPhone.requestFocus()
                 return@setOnClickListener
             }
-
+            if (original == null && AccountStore.accounts.value.any { it.phone == phone }) {
+                d.tilPhone.error = "该手机号已添加，请在原账号上点重新登录"
+                return@setOnClickListener
+            }
+            if (sending || loginJob?.isActive == true) return@setOnClickListener
             val code = d.etCode.text?.toString()?.trim().orEmpty()
             val pwd = d.etPassword.text?.toString().orEmpty()
             if (mode == 1 && code.isEmpty()) return@setOnClickListener toast("请先获取并输入短信验证码")
@@ -184,60 +236,80 @@ class AccountsFragment : Fragment() {
                 return@setOnClickListener
             }
 
-            val acc = Account(
-                phone = phone,
-                password = if (mode == 0) pwd else "",
-                authType = when (mode) {
-                    1 -> Account.AUTH_SMS
-                    2 -> Account.AUTH_WEB
-                    else -> Account.AUTH_PWD
-                },
-                // 每个账号一套设备标识，避免所有账号在服务端看起来来自同一台设备
-                schild = Account.newSchild(),
-                deviceModel = Account.newDeviceModel()
-            )
-            AccountStore.upsert(acc)
-            dialog.dismiss()
-
             if (mode == 2) {
-                openWebLogin(acc)
+                dialog.dismiss()
+                openWebLogin(phone, original)
                 return@setOnClickListener
             }
-
-            toast("正在登录…")
-            viewLifecycleOwner.lifecycleScope.launch {
+            val authType = if (mode == 1) Account.AUTH_SMS else Account.AUTH_PWD
+            val acc = (original ?: Account(phone = phone, schild = Account.newSchild(),
+                deviceModel = Account.newDeviceModel())).forLogin(authType, pwd)
+            setBusy(true)
+            loginJob = viewLifecycleOwner.lifecycleScope.launch {
                 val session = CxSession(acc)
-                val err = if (mode == 1) session.loginBySmsCode(code) else session.login()
-                AccountStore.upsert(acc)
-                if (err.isEmpty()) {
-                    toast("登录成功（${acc.display}）")
+                val err = if (authType == Account.AUTH_SMS) session.loginBySmsCode(code) else session.login()
+                if (!dialog.isShowing) return@launch
+                val failure = err.ifBlank { AccountStore.saveLogin(original, acc) }
+                if (failure.isEmpty()) {
+                    val saved = AccountStore.get(acc.id)
+                    toast(if (saved?.name.isNullOrBlank()) "登录成功，暂未读到真实姓名，可点刷新资料"
+                        else "登录成功（${saved?.display}）")
+                    dialog.dismiss()
                 } else {
-                    LogStore.add("[${acc.phone}] $err", false)
-                    offerWebLogin(acc, err)
+                    setBusy(false)
+                    d.tvHint.text = failure
+                    if (CxSession.requiresCaptcha(err)) {
+                        MaterialAlertDialogBuilder(requireContext())
+                            .setTitle("需要人工验证")
+                            .setMessage("请在官方页面完成验证并登录。")
+                            .setPositiveButton("网页登录") { _, _ ->
+                                dialog.dismiss()
+                                openWebLogin(phone, original)
+                            }
+                            .setNegativeButton("返回", null)
+                            .show()
+                    } else if (mode == 1) {
+                        d.etCode.selectAll()
+                        d.etCode.requestFocus()
+                    }
                 }
             }
         }
 
         d.btnSendCode.setOnClickListener {
             val phone = d.etPhone.text?.toString()?.trim().orEmpty()
-            if (phone.isEmpty()) return@setOnClickListener toast("请先填手机号")
-
+            if (!Regex("[0-9]{11}").matches(phone)) return@setOnClickListener toast("请填写 11 位手机号")
+            if (original == null && AccountStore.accounts.value.any { it.phone == phone })
+                return@setOnClickListener toast("手机号已添加，请在原账号上点重新登录")
+            if (sending || loginJob?.isActive == true) return@setOnClickListener
+            fun resetSend() {
+                sending = false
+                d.btnSendCode.text = "获取验证码"
+                d.btnSendCode.isEnabled = loginJob?.isActive != true
+                d.etPhone.isEnabled = original == null && loginJob?.isActive != true
+                confirm.isEnabled = loginJob?.isActive != true
+            }
+            val sms = CxSession((original ?: Account(phone = phone, schild = Account.newSchild(),
+                deviceModel = Account.newDeviceModel())).forLogin(Account.AUTH_SMS))
             fun doSend(validate: String) {
+                sending = true
+                d.etPhone.isEnabled = false
+                confirm.isEnabled = false
                 d.btnSendCode.isEnabled = false
                 d.btnSendCode.text = "发送中…"
-                viewLifecycleOwner.lifecycleScope.launch {
-                    val err = CxSession(
-                        Account(
-                            phone = phone,
-                            authType = Account.AUTH_SMS,
-                            schild = Account.newSchild(),
-                            deviceModel = Account.newDeviceModel()
-                        )
-                    ).sendSmsCode(validate)
-
-                    if (err.startsWith("需要人机验证")) {
+                smsJob = viewLifecycleOwner.lifecycleScope.launch {
+                    val err = sms.sendSmsCode(validate)
+                    if (!dialog.isShowing) return@launch
+                    if (err.startsWith("需要人机验证") && validate.isBlank()) {
                         d.btnSendCode.text = "需人机验证"
-                        onCaptchaValidate = { v -> doSend(v) }
+                        onCaptchaValidate = { v ->
+                            if (dialog.isShowing) {
+                                if (v == null) {
+                                    resetSend()
+                                    toast("未完成验证，可重新获取验证码")
+                                } else doSend(v)
+                            }
+                        }
                         captchaLauncher.launch(
                             CaptchaActivity.intent(
                                 requireContext(), null,
@@ -251,18 +323,19 @@ class AccountsFragment : Fragment() {
 
                     if (err.isNotEmpty()) {
                         toast(err)
-                        d.btnSendCode.text = "获取验证码"
-                        d.btnSendCode.isEnabled = true
+                        resetSend()
                         return@launch
                     }
+                    sending = false
+                    confirm.isEnabled = true
+                    d.etPhone.isEnabled = original == null
                     toast("验证码已发送，请注意查收")
                     for (i in 60 downTo 1) {
                         if (!isAdded) return@launch
                         d.btnSendCode.text = "${i}s 后重发"
                         delay(1000)
                     }
-                    d.btnSendCode.text = "重新获取"
-                    d.btnSendCode.isEnabled = true
+                    resetSend()
                 }
             }
 
@@ -270,27 +343,7 @@ class AccountsFragment : Fragment() {
         }
     }
 
-    /** 登录失败且看起来是被验证码拦了，就直接把人送去官方网页登录 */
-    private fun offerWebLogin(acc: Account, err: String) {
-        val looksLikeCaptcha = err.contains("验证码") || err.contains("会话") ||
-            err.lowercase().contains("captcha")
-        if (!looksLikeCaptcha) {
-            toast(err)
-            return
-        }
-        MaterialAlertDialogBuilder(requireContext())
-            .setTitle("需要人工验证")
-            .setMessage("$err\n\n学习通用的验证码是滑块/点选，类型还会变，程序无法自动过。用官方网页登录一下即可，遇到验证码手动滑一下。")
-            .setPositiveButton("网页登录") { _, _ -> openWebLogin(acc) }
-            .setNegativeButton("算了", null)
-            .show()
-    }
-
-    private fun openWebLogin(acc: Account) {
-        webLoginLauncher.launch(
-            WebAuthActivity.intent(
-                requireContext(), acc.id, WebAuthActivity.URL_LOGIN, "网页登录 · ${acc.phone}"
-            )
-        )
+    private fun openWebLogin(phone: String, original: Account?) {
+        webLoginLauncher.launch(WebAuthActivity.intent(requireContext(), phone, original?.id))
     }
 }
